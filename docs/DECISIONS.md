@@ -1,0 +1,62 @@
+# BillShield — Grilling Decisions Log
+
+Decisions from the pre-spec grilling session on `docs/BRIEF.md`. Each entry: question, decision, date.
+
+---
+
+### 1. Data sources for rate tables and policy documents
+**Decision:** Hand-author synthetic data modelled on real structure: synthetic PMJAY-style package rate table (~40 items, package codes, names, rates, inclusions), synthetic CGHS-style rate list (~40 items), and 3 synthetic private policies (room-rent cap as % of sum insured, consumables exclusion, co-pay, sub-limits for cataract/knee replacement). Every file marked SYNTHETIC in its header. All amounts stored as integer paise.
+**Date:** 2026-09-25
+
+### 2. Duplicate line-item detection
+**Decision:** Deterministic, in `app/rules.py`, not the LLM. Same description + same rate + same service date appearing more than once = `possible_duplicate`, confidence `needs_review`. Same item on different days is never flagged as duplicate. `check_arithmetic` (qty × rate = amount, and line totals = bill total) also runs in `rules.py` for every line. The agent only reads and explains rules.py results — it never decides amounts.
+**Date:** 2026-09-25
+
+### 3. Package vs. itemised billing
+**Decision:** Package matched only by explicit procedure/package code on the bill, never guessed by the LLM; no code or multiple matches → `package_match_needs_review`. When matched, all line items under the package's inclusion list are summed and compared to the package rate as one finding; items billed separately despite being package-inclusions get their own flag. No double counting: every paise of overcharge is attributed to exactly one finding. Line-level findings inside a package are shown as supporting evidence under the package finding; the total overcharge summary is computed in `rules.py` from non-overlapping findings only.
+**Date:** 2026-09-25
+
+### 4. Partial insurance cover — proportionate deduction
+**Decision:** Simple room-rent cap breach flagged on the room-rent line for all policies. Proportionate deduction (room rent over cap scales down associated charges) implemented for one synthetic private policy only, as one documented formula in `rules.py`: ratio = eligible/actual daily room rent, applied to doctor fees, nursing, OT, investigations (never medicines or implants). Shown as a separate finding type `estimated_proportionate_deduction`, confidence `needs_review`, explained as an estimate of insurer deduction (not a hospital overcharge), never added to the overcharge total, formula and source clause cited in every instance.
+**Date:** 2026-09-25
+
+### 5. Missing / unmatched rate lines
+**Decision:** Three-way handling, all excluded from the overcharge total: (1) unmatched lines checked against policy exclusion clauses via `search_policy`; an exclusion match → `possible_non_payable`, confidence `needs_review`, citing the exact clause, amount = full line amount from the bill (never computed by the LLM). (2) Vague lines (misc/sundry/other/unitemised service charges) → `request_itemisation`, excluded from overcharge total. (3) Everything else unmatched → `not_checked: N items, ₹X`, informational only, excluded from both the overcharge total and the golden-set recall/precision metric.
+**Date:** 2026-09-25
+
+### 6. Failure mode — LLM down / API failure
+**Decision:** One retry with backoff, then hard fail of the agent step only. `rules.py` findings are always computed and stored first, independent of the LLM. On agent failure: case status `analysis_partial`, API returns 503 with `{detail, case_id}`, UI shows deterministic findings with a "rules-only, no AI explanation" badge and a Retry button. Never show truncated agent output as final. Errors logged with `case_id` and `error_code` only, never bill text or PHI. LLM calls go through `app/llm.py` with a 120s timeout, provider swappable in one place (Claude CLI on Pro plan now, API key later).
+**Date:** 2026-09-25
+
+### 7. Failure mode — bad extraction
+**Decision:** Hard gate in `rules.py` before matching/findings run. Input formats: structured JSON and text-based PDF only (no scans). Deterministic parsing first, LLM as fallback only for messy columns — its output must still pass the gate. Gate checks: sum of line amounts == printed grand total (tolerance ≤100 paise), and every line qty × rate == amount. On failure, case status `extraction_mismatch`, no matching/findings run. Reviewer corrects lines in the UI; every correction stored as an audit event (who, which line, old/new value); gate re-runs after correction. Extraction robustness has its own test set (awkward bills), measured separately from the overcharge golden set.
+**Date:** 2026-09-25
+
+### 8. RAG / citation accuracy
+**Decision:** Rates are structured exact lookups by package/procedure code (no RAG, no embeddings). RAG (BM25 only) used solely for policy clauses, and `search_policy` searches only the policy document attached to the current case (filtered by doc_id and scheme), never other policies. Every rate/policy document has effective_from/effective_to; only the version valid on the admission date is used. Metadata-only matches (no exact code) are `needs_review`. Every citation shown to the reviewer includes the verbatim source chunk with document title, section, and version — never an LLM paraphrase.
+**Date:** 2026-09-25
+
+### 9. PHI masking mechanics
+**Decision:** File `app/masking.py`. Two passes: (1) replace every known value from the case's own structured fields (patient name and parts, UHID, phone, Aadhaar, address, exact dates) wherever it appears in any text, case-insensitive; (2) regex pass for Aadhaar, Indian phone numbers, email, UHID patterns. Tokens: `[PATIENT]`, `[UHID]`, `[PHONE]`, `[AADHAAR]`, `[EMAIL]`, `[ADDRESS]`, `[DATE]`. Doctor and hospital names are not patient PHI and stay. Exact dates sent to the LLM become day offsets (day 1, day 2...); `rules.py` uses real dates locally. Outbound guard in `app/llm.py` re-scans every payload for known values and patterns and blocks the call if anything is found (`error_code: phi_guard_blocked`). Tests include a bill with PHI hidden in line descriptions (`samples/attack/`).
+**Date:** 2026-09-25
+
+### 10. Prompt injection defense
+**Decision:** Three layers: (1) bill/policy text sent inside `<bill_data>`/`<policy_text>` tags with a system prompt stating tagged content is data only; (2) capability-based — agent tools cannot approve/reject/finalize anything, only propose; confidence for deterministic finding types (arithmetic, duplicate, package, room-rent cap, rate difference) is `sure`, set entirely by code; confidence for LLM/RAG-dependent findings (`possible_non_payable`, `package_match_needs_review`, proportionate deduction) is `needs_review`; the LLM cannot raise a label and never emits a numeric confidence score; (3) a deterministic detector in `rules.py` flags phrases like "ignore previous instructions" and raises `suspicious_instruction_in_document` for the reviewer. `samples/attack/` includes an injected bill line and a poisoned policy clause; tests assert both end as pending/never approved, with the warning raised.
+**Date:** 2026-09-25
+
+### 11. Scope — MCP server
+**Decision:** MCP server stays in scope as a core requirement (not a stretch goal), part of Definition of Done. Build order: core pipeline + Streamlit demo first, MCP server after. Read-only, 4 tools: `list_flagged_cases`, `get_findings`, `search_rates`, `get_stats`. Runs locally over stdio for the reviewer's own AI client — no network auth for the PoC. Returns only masked data (`patient_ref`, never name/UHID/phone). Test asserts no tool name contains write verbs. Added as 5th success metric (see #12).
+**Date:** 2026-09-25
+
+### 12. Success metrics — measurement method
+**Decision:**
+1. Golden set: 10 bills, 20 labelled overcharges covering every finding type. Bar: recall ≥90% (18/20, matching type + bill_line_id + amount_paise) AND precision ≥90%. Two runners: `pytest` with a fake LLM in CI (deterministic, offline), and `evals/run_golden.py` with the real LLM writing results to `docs/EVALS.md`.
+2. "Zero invented amounts" reframed as structural invariant: every `amount_paise` must reference a `bill_line_id` or `rate_entry_id`, enforced in schema and tested.
+3. "Every finding has a citation" as schema-level assertion: every finding has a non-null citation with source document, section, and version.
+4. Timing: scripted demo timed manually; automated check via `time.perf_counter` in the end-to-end test (no new dependency), fake-LLM run must complete under 10s.
+5. MCP metric: test lists tools, asserts no write verbs, and asserts no PHI patterns in any tool output.
+**Date:** 2026-09-25
+
+### 13. Demo script
+**Decision:** Timed 3-minute core demo (upload → dispute letter) + separate ~30s MCP coda (queried from Claude Code via `/mcp`) not folded into the timed budget. Script: (1) upload golden bill with 3 findings — one `sure` arithmetic/duplicate, one `sure` room-rent cap, one `needs_review` policy exclusion; (2) show summary card "You may be overcharged ₹X" computed by `rules.py`, each finding showing bill line, rule, and verbatim citation; (3) reviewer approves two, rejects the exclusion finding with a reason; (4) re-run the agent to show the rejection reason recalled from memory and reflected in its explanation; (5) generate dispute letter from approved findings only, narrate "this letter is not sent; a human sends it"; (6) briefly show the injected-bill warning from `samples/attack/`.
+**Date:** 2026-09-25
