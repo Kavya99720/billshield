@@ -48,14 +48,15 @@ Hospital bills in India are long, itemised, and full of jargon — room rent, co
 
 - **FastAPI** backend serving the extraction, matching, and finding-generation pipeline.
 - **SQLite** for storing bills, rate tables, policy clauses, findings, and audit trail.
-- **RAG** over package rate tables and policy clause documents to ground rule citations.
-- **A ReAct agent** with memory and its own internal tools — `get_bill`, `search_rates`, `search_policy`, `check_arithmetic`, `recall_reviewer_feedback`, `submit_findings` — reasons through each bill line and assembles findings; `submit_findings` is the only way the agent can finish, and it runs under a hard step limit.
-- **A separate read-only MCP server** lets outside AI clients (e.g. Claude Code or a reviewer's own assistant) read flagged bills, findings, rates, and stats — it can never approve, reject, create, or send anything, and is not used by the agent itself.
+- **Rates are exact structured lookups** by package/procedure code against the rate tables (PMJAY/CGHS/private) — never fuzzy or embedding-matched. **RAG (BM25, no embeddings)** is used only for policy clauses, scoped to the policy document attached to the current case, with effective-date versioning so only the version valid on the admission date is used.
+- **A ReAct agent** with memory and its own internal tools — `get_bill`, `search_rates`, `search_policy`, `check_arithmetic`, `recall_reviewer_feedback`, `submit_findings` — reasons through each bill line and assembles findings; `submit_findings` is the only way the agent can finish, and it runs under a hard step limit. All arithmetic, duplicate-detection, package-rate, and overcharge-total logic is deterministic (`app/rules.py`) — the agent narrates findings, it never computes amounts or sets confidence.
+- **A separate read-only MCP server** (in scope, part of Definition of Done — not a stretch goal) lets outside AI clients (e.g. Claude Code or a reviewer's own assistant) read flagged bills, findings, rates, and stats via 4 tools (`list_flagged_cases`, `get_findings`, `search_rates`, `get_stats`), running locally over stdio. It returns masked data only (no patient name/UHID/phone) and can never approve, reject, create, or send anything; it is not used by the agent itself.
 - **Streamlit** UI for upload, review, and approval.
 
 ## 8. Success metrics
 
-- Catches at least **9 of 10** known overcharges in the golden test set.
+- Catches at least **90% (18/20) of known overcharges** in the golden test set, **with precision ≥ 90%** (few false accusations).
 - **Zero invented amounts** — every rupee figure traces back to the bill or a rate table.
 - **Every finding has a citation** to a specific rule or rate-table entry.
 - **Full demo runs in under 3 minutes**, upload to dispute letter.
+- **MCP server is read-only and PHI-free** — an MCP client can list flagged cases and read findings with zero PHI and no ability to change anything.
