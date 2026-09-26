@@ -26,7 +26,7 @@ def _doc() -> str:
     )
 
 
-def test_fr26_chunks_respect_limits_and_headings():
+def test_chunk_respects_limits_and_headings():
     chunks = chunk_policy(_doc())
 
     assert [c[1] for c in chunks] == list(range(len(chunks)))
@@ -41,7 +41,7 @@ def test_fr26_chunks_respect_limits_and_headings():
     assert "room0" not in "".join(t for s, _, t in chunks if s == "Exclusions")
 
 
-def test_fr26_chunk_text_is_verbatim():
+def test_chunk_text_is_verbatim():
     doc = _doc()
     chunks = chunk_policy(doc)
     bodies = [c[2].split("\n\n", 1)[1] for c in chunks if c[0] == "Exclusions"]
@@ -49,7 +49,7 @@ def test_fr26_chunk_text_is_verbatim():
     assert "\n\n".join(bodies) == expected
 
 
-def test_fr26_oversized_paragraph_split_verbatim():
+def test_chunk_oversized_paragraph_split_verbatim():
     long_para = _paragraph("w", 450)
     chunks = chunk_policy(f"## Long\n\n{long_para}")
 
@@ -61,7 +61,7 @@ def test_fr26_oversized_paragraph_split_verbatim():
         assert len(text) <= MAX_CHUNK_CHARS
 
 
-def test_fr06_ties_by_chunk_id_and_no_zero_scores(db_session):
+def test_search_ties_by_chunk_id_and_no_zero_scores(db_session):
     policy = Policy(
         scheme="PRIVATE",
         title="SYNTHETIC",
