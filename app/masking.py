@@ -48,8 +48,32 @@ _PASS2_PATTERNS: Tuple[Tuple[str, Pattern, str], ...] = (
 
 
 def load_identity(db: Session, case_id: int) -> Optional[CaseIdentity]:
-    """The only function in this module that reads case_identity (SEC-11)."""
+    """One of the two functions in this module that reads case_identity (SEC-11)."""
     return db.get(CaseIdentity, case_id)
+
+
+def store_identity(db: Session, case_id: int, identity: object) -> None:
+    """Write the case's identity row. The only writer of `case_identity` anywhere in the
+    app, called once by `services.create_case` at upload (FR-01, SEC-11).
+
+    `identity` is duck-typed (e.g. `extract.IdentityFields`) so this module need not
+    import `app.extract` and keeps the NFR-07 layering acyclic: it reads
+    patient_name/uhid/phone/aadhaar/address/date_of_birth attributes, defaulting each
+    to None. A row is written only when at least one field is present; `patient_name`
+    defaults to "" (not None, which the column disallows) when the name itself is
+    missing but another field is present.
+    """
+    fields = {
+        "uhid": getattr(identity, "uhid", None),
+        "phone": getattr(identity, "phone", None),
+        "aadhaar": getattr(identity, "aadhaar", None),
+        "address": getattr(identity, "address", None),
+        "date_of_birth": getattr(identity, "date_of_birth", None),
+    }
+    patient_name = getattr(identity, "patient_name", None)
+    if patient_name is None and not any(fields.values()):
+        return
+    db.add(CaseIdentity(case_id=case_id, patient_name=patient_name or "", **fields))
 
 
 def _literal_pattern(value: str) -> Pattern:

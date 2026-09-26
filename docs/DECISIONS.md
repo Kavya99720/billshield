@@ -60,3 +60,23 @@ Decisions from the pre-spec grilling session on `docs/BRIEF.md`. Each entry: que
 ### 13. Demo script
 **Decision:** Timed 3-minute core demo (upload → dispute letter) + separate ~30s MCP coda (queried from Claude Code via `/mcp`) not folded into the timed budget. Script: (1) upload golden bill with 3 findings — one `sure` arithmetic/duplicate, one `sure` room-rent cap, one `needs_review` policy exclusion; (2) show summary card "You may be overcharged ₹X" computed by `rules.py`, each finding showing bill line, rule, and verbatim citation; (3) reviewer approves two, rejects the exclusion finding with a reason; (4) re-run the agent to show the rejection reason recalled from memory and reflected in its explanation; (5) generate dispute letter from approved findings only, narrate "this letter is not sent; a human sends it"; (6) briefly show the injected-bill warning from `samples/attack/`.
 **Date:** 2026-09-25
+
+---
+
+## Grilling session: services.py SPEC change (SEC-11 writer, audit entity types, FR-26 policy limits)
+
+### 14. `case_identity` writer and missing patient name
+**Decision:** `services.create_case` is the only caller of a new `masking.store_identity` (the sole writer of `case_identity`, alongside the two existing readers `masking.load_identity` and `letters.render_for_view` — SEC-11). A row is written whenever any identity field (name, UHID, phone, Aadhaar, address, DOB) is present on the extracted bill; `patient_name` defaults to `""` when absent — masking pass 1 already skips empty values, so the other fields stay protected by pass 1 and pass 2 covers the rest. No identity field at all → no row written.
+**Date:** 2026-09-26
+
+### 15. Audit payload shape for admin loads (FR-26/FR-28)
+**Decision:** `audit_events.entity_type` gains `rate_table`|`policy`. Each load audits `entity_id` = the newly created row's id, `old_value = null` (a create), `new_value` = non-PHI schema metadata already public in the table itself: `{scheme, name, version, entry_count}` for a rate table, `{scheme, title, version, chunk_count, has_limits}` for a policy.
+**Date:** 2026-09-26
+
+### 16. `policy_limits` bounds when loaded via FR-26
+**Decision:** No new constraints beyond the existing `PolicyLimits` CHECKs: `room_rent_cap_per_day_paise` ≥0, `room_rent_cap_percent_of_si` 0–100, `copay_percent` 0–100 — zero is allowed in all three (e.g. copay_percent=0 is a real, common case). Exactly one of the two cap forms must be given, matching the schema-level CHECK. Any int expected as a bool, or any float anywhere, is rejected (money policy, integers only).
+**Date:** 2026-09-26
+
+### 17. `sublimits` key validation
+**Decision:** `sublimits` is validated only as `{non-empty str: int ≥0}` — no cross-check against loaded `rate_entries.code`, since SPEC defines no code-format contract and a rate table need not be loaded before its policy.
+**Date:** 2026-09-26

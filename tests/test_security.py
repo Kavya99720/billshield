@@ -353,9 +353,10 @@ def _scan_case_identity(source: str, module: str) -> _CaseIdentityReferenceFinde
 
 
 def test_sec11_case_identity_readers_only():
-    """Only masking.load_identity and letters.render_for_view read case_identity; no other
-    module in app/ (or mcp_server.py, scripts/, evals/, ui/) references the table or model,
-    and no code path accesses a `.case_identity` attribute. (SEC-11)"""
+    """Only masking.load_identity and letters.render_for_view read case_identity, and
+    masking.store_identity is the only writer; no other module in app/ (or mcp_server.py,
+    scripts/, evals/, ui/) references the table or model, and no code path accesses a
+    `.case_identity` attribute. (SEC-11)"""
     # Self-check: a function-level use is flagged, an annotation-only use is not.
     flagged = _scan_case_identity(
         "from app.models import CaseIdentity\n"
@@ -392,6 +393,7 @@ def test_sec11_case_identity_readers_only():
 
     assert function_readers == {
         ("app.masking", "load_identity"),
+        ("app.masking", "store_identity"),
         ("app.letters", "render_for_view"),
     }
     assert set(module_level_imports) <= {"app.masking", "app.letters"}

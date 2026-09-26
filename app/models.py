@@ -56,7 +56,7 @@ CONFIDENCE_LEVELS = ("sure", "needs_review")
 
 FINDING_STATUSES = ("proposed", "approved", "rejected", "superseded")
 
-ENTITY_TYPES = ("case", "bill_line", "finding", "review", "letter")
+ENTITY_TYPES = ("case", "bill_line", "finding", "review", "letter", "rate_table", "policy")
 
 REVIEW_ACTIONS = ("approve", "reject")
 
