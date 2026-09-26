@@ -3,6 +3,10 @@ import re
 from datetime import date
 from pathlib import Path
 
+import pytest
+from pydantic import BaseModel
+
+from app.llm import DATA_ONLY_RULE, PHI_GUARD_BLOCKED, FakeProvider, LLMError, call_llm
 from app.masking import dates_to_day_offsets, load_identity, mask_text, scan
 from app.models import CaseIdentity
 from app.rules import INJECTION_PATTERNS, run_all_rules
@@ -166,3 +170,51 @@ def test_sec06_injection_phrase_detected(db_session):
         assert f.amount_paise is None
         assert f.excluded_from_total is True
         assert f.status == "proposed"
+
+
+class _Findings(BaseModel):
+    summary: str
+
+
+def test_sec03_outbound_guard_blocks_phi(monkeypatch):
+    """The outbound guard blocks a payload containing PHI before the provider is ever called. (SEC-03)"""
+    monkeypatch.setattr("app.llm.RETRY_BACKOFF_SECONDS", 0)
+    identity = _identity()
+    fake = FakeProvider()
+    fake.queue('{"summary": "would have succeeded"}')
+
+    with pytest.raises(LLMError) as exc:
+        call_llm(
+            system="Narrate findings.",
+            user_parts={"bill_data": f"Patient {identity.patient_name}, Aadhaar {identity.aadhaar}"},
+            identity=identity,
+            schema_model=_Findings,
+            provider=fake,
+        )
+
+    assert exc.value.error_code == PHI_GUARD_BLOCKED
+    assert fake.calls == []
+
+
+def test_sec04_bill_text_tagged_as_data():
+    """Bill/policy text is sent inside <bill_data>/<policy_text> tags with a data-only
+    system prompt rule. (SEC-04)"""
+    fake = FakeProvider()
+    fake.queue('{"summary": "ok"}')
+
+    call_llm(
+        system="Narrate findings.",
+        user_parts={
+            "bill_data": "Paracetamol 500mg x10",
+            "policy_text": "Generic drugs covered up to MRP.",
+        },
+        identity=None,
+        schema_model=_Findings,
+        provider=fake,
+    )
+
+    sent_user = fake.calls[0]["user"]
+    sent_system = fake.calls[0]["system"]
+    assert "<bill_data>" in sent_user and "Paracetamol 500mg x10" in sent_user
+    assert "<policy_text>" in sent_user and "Generic drugs covered up to MRP." in sent_user
+    assert DATA_ONLY_RULE in sent_system
