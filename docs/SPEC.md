@@ -28,8 +28,8 @@ Out of scope: photo/OCR bill capture, actually sending letters or filing dispute
 | **Package** | A bundled procedure/service billed under a single PMJAY/CGHS/private code, with an inclusion list of line items assumed covered by the package rate. |
 | **Finding** | A single flagged issue on a case (e.g. a possible overcharge or non-payable item), with a type, confidence, amount, citation, and status. |
 | **Citation** | The verbatim source backing a finding: a rate-table entry (code/table/version) or a policy clause (document/section/version/verbatim chunk). Never an LLM paraphrase. |
-| **`sure`** | Confidence label for findings computed entirely deterministically (arithmetic, duplicates, package sums, room-rent cap, rate-above-schedule). Set only by code. |
-| **`needs_review`** | Confidence label for findings that depend on LLM narration, RAG retrieval, or an estimate. Set only by code; the LLM cannot raise or emit a confidence value. |
+| **`sure`** | Confidence label for findings computed entirely deterministically (arithmetic, package sums, room-rent cap, rate-above-schedule). Set only by code. |
+| **`needs_review`** | Confidence label for findings that depend on LLM narration, RAG retrieval, an estimate, or a deterministic match that can still be legitimate (e.g. duplicate detection). Set only by code; the LLM cannot raise or emit a confidence value. |
 
 ## 4. Journey and state machines
 
@@ -60,13 +60,16 @@ Any transition not shown above is invalid and rejected with `409` (FR-29).
 
 ## 5. Data model
 
-All monetary columns are `amount_paise`-style integers with `CHECK (amount_paise >= 0)` and `CHECK (typeof(amount_paise) = 'integer')`. There is no `users` table in PoC scope — actors are identified by an opaque `actor_id` string carried in the API-key-authenticated request (§SEC-01), sufficient to enforce the four-eyes rule (§2) without storing PHI about staff.
+All monetary columns are `amount_paise`-style integers with `CHECK (amount_paise >= 0)` and `CHECK (typeof(amount_paise) = 'integer')`. There is no `users` table in PoC scope — actors are identified by the `X-Actor-Id` request header (§SEC-01), sufficient to enforce the four-eyes rule (§2) without storing PHI about staff.
 
 **`cases`**
-`id` PK, `patient_ref` (opaque reference, never a real name), `scheme` (`PMJAY`\|`CGHS`\|`PRIVATE`), `policy_id` FK→policies, `admission_date`, `discharge_date`, `status` (case state machine, §4), `uploaded_by` (actor_id), `created_at`, `updated_at`.
+`id` PK, `patient_ref` (opaque reference, never a real name), `scheme` (`PMJAY`\|`CGHS`\|`PRIVATE`), `policy_id` FK→policies, `package_code` (nullable — case-level package code when the whole admission is billed under one package, used by FR-09), `admission_date`, `discharge_date`, `bill_total_paise` (printed grand total from the bill, used by the extraction gate, FR-03), `status` (case state machine, §4), `uploaded_by` (actor_id), `created_at`, `updated_at`.
+
+**`case_identity`**
+`case_id` PK, FK→cases, `patient_name`, `uhid`, `phone`, `aadhaar`, `address`, `date_of_birth`. Stored locally only; never returned by any list endpoint or by the MCP server (FR-24). Used only by masking pass 1 (SEC-02) and letter rendering (SEC-09) — the only two code paths permitted to read it.
 
 **`bill_lines`**
-`id` PK, `case_id` FK→cases, `line_no`, `description`, `quantity` (integer), `rate_paise`, `amount_paise`, `service_date`, `corrected` (bool, default false), `corrected_at`.
+`id` PK, `case_id` FK→cases, `line_no`, `description`, `code` (nullable — procedure/package/item code, used by FR-05, FR-09, FR-25), `quantity` (integer), `rate_paise`, `amount_paise`, `service_date`, `corrected` (bool, default false), `corrected_at`.
 CHECK: `quantity > 0`. Unique: (`case_id`, `line_no`).
 
 **`rate_tables`**
@@ -83,6 +86,9 @@ Unique: (`rate_table_id`, `code`, `effective_from`).
 `id` PK, `policy_id` FK→policies, `section`, `chunk_index`, `text` (verbatim, for BM25 + citation display).
 Unique: (`policy_id`, `chunk_index`).
 
+**`policy_limits`**
+`policy_id` PK, FK→policies, `sum_insured_paise`, `room_rent_cap_per_day_paise` (nullable), `room_rent_cap_percent_of_si` (nullable — exactly one of the two cap forms is set per policy), `copay_percent`, `sublimits` (JSON `{procedure_code: amount_paise}`), `supports_proportionate_deduction` (bool). Used by FR-11 (room-rent cap) and FR-12 (proportionate deduction).
+
 **`findings`**
 `id` PK, `case_id` FK→cases, `bill_line_id` FK→bill_lines (nullable), `rate_entry_id` FK→rate_entries (nullable), `type` (enum, §6), `confidence` (`sure`\|`needs_review`), `amount_paise` (nullable only for purely informational types: `request_itemisation`, `not_checked`, `suspicious_instruction_in_document`), `excluded_from_total` (bool), `citation_document`, `citation_section`, `citation_version`, `citation_chunk` (nullable when citing a rate entry rather than a policy clause), `explanation` (LLM-narrated text, nullable until agent runs), `status` (finding state machine, §4, default `proposed`), `created_at`, `updated_at`.
 CHECK: `bill_line_id IS NOT NULL OR rate_entry_id IS NOT NULL` (FR-27). Unique: (`case_id`, `bill_line_id`, `type`) — prevents duplicate findings of the same type on the same line.
@@ -94,7 +100,7 @@ CHECK: `bill_line_id IS NOT NULL OR rate_entry_id IS NOT NULL` (FR-27). Unique: 
 `id` PK, `case_id` FK→cases, `finding_ids` (JSON list of approved finding IDs included), `content` (rendered text, real patient details filled in locally per SEC-09), `status` (`draft`, always — never `sent`), `generated_at`.
 
 **`agent_memory`**
-`id` PK, `case_id` FK→cases, `finding_type`, `bill_line_id` FK→bill_lines (nullable), `rate_entry_id` FK→rate_entries (nullable), `reason` (rejection reason text), `source_review_id` FK→reviews, `created_at`.
+`id` PK, `scope` (text, `finding_type:scheme` — e.g. `possible_non_payable:PRIVATE`), `finding_type`, `reason` (rejection reason text), `source_review_id` FK→reviews, `created_at`. `recall_reviewer_feedback` reads by `scope`, so a rejection lesson applies to every future case with the same finding type and scheme, not only the case it originated from.
 
 **`audit_events`**
 `id` PK, `entity_type` (`case`\|`bill_line`\|`finding`\|`review`\|`letter`), `entity_id`, `actor_id`, `action`, `old_value` (JSON, PHI-free), `new_value` (JSON, PHI-free), `created_at`.
@@ -109,7 +115,7 @@ Append-only: no update/delete path exists in the API (FR-28).
 - **FR-05** Rate lookup is an exact structured match by package/procedure code against the applicable rate table (PMJAY/CGHS/private) — never fuzzy or embedding-based.
 - **FR-06** Policy clause matching uses BM25 RAG scoped to the policy document attached to the current case (filtered by `doc_id` and `scheme`), using only the version whose `effective_from`/`effective_to` covers the admission date.
 - **FR-07** `check_arithmetic` runs in `rules.py` for every line: `quantity × rate == amount`, and sum of lines == bill total.
-- **FR-08** Duplicate detection: same description + same rate + same service date appearing more than once → finding `possible_duplicate` (`sure`). Same item on different days is never flagged.
+- **FR-08** Duplicate detection: same description + same rate + same service date appearing more than once → finding `possible_duplicate` (`needs_review` — a same-day repeat can be a legitimate re-administration). Same item on different days is never flagged.
 - **FR-09** Package matching: only by explicit procedure/package code on the bill. Matched → inclusion-list line items summed and compared to the package rate as one finding `package_overcharge` (`sure`). No code, or multiple candidate matches → `package_match_needs_review` (`needs_review`).
 - **FR-10** Line items billed separately despite being inside a matched package's inclusion list → finding `package_inclusion_billed_separately` (`sure`), shown as supporting evidence under the package finding.
 - **FR-11** Room-rent cap breach → finding `room_rent_cap_breach` (`sure`) on the room-rent line, for all policy types.
@@ -119,7 +125,7 @@ Append-only: no update/delete path exists in the API (FR-28).
 - **FR-15** Every other unmatched line → `not_checked: N items, ₹X` (informational only), excluded from both the overcharge total and the golden-set recall/precision metric.
 - **FR-16** The overcharge total is computed in `rules.py` from non-overlapping findings only — every paise of overcharge is attributed to exactly one finding; no double counting between a package finding and the line-level findings it supersedes.
 - **FR-17** *(revised)* A reviewer may approve or reject each finding, and may edit only its `explanation` text. Reviewers can never edit a finding's `amount_paise` — amounts change only via FR-04 line correction (which triggers re-analysis). Subject to the four-eyes rule (§2).
-- **FR-18** A rejection and its reason are stored (`reviews.reason`) and written to `agent_memory`; a subsequent agent run recalls it via `recall_reviewer_feedback` and reflects it in the finding's explanation.
+- **FR-18** A rejection and its reason are stored (`reviews.reason`) and written to `agent_memory` keyed by `scope` (finding type + scheme); a subsequent agent run — on this case or any future case sharing that scope — recalls it via `recall_reviewer_feedback` and reflects it in the finding's explanation.
 - **FR-19** The dispute letter is drafted from approved findings only, citing the exact bill line, the rule it breaks, and the source citation. Generation only — the letter is never sent by the system.
 - **FR-20** A review queue lists cases/findings with status `in_review` (or `analysed`/`analysis_partial` awaiting first review).
 - **FR-21** A health endpoint reports service status with no auth required.
@@ -139,7 +145,7 @@ Append-only: no update/delete path exists in the API (FR-28).
 - **AI-01** All LLM access goes through a single `app/llm.py` wrapper; provider is swappable in one place (Claude CLI on Pro plan now, API key later).
 - **AI-02** 120s timeout, one retry with backoff, then hard-fail the agent step only. `rules.py` findings (FR-07 through FR-16, FR-25) are always computed and stored first, independent of the LLM.
 - **AI-03** Every LLM call enforces a strict JSON output schema; malformed output is treated as a failure under AI-02.
-- **AI-04** Confidence labels are set only by code, never by the LLM: deterministic finding types are `sure`; LLM/RAG-dependent finding types are `needs_review`. The LLM never emits or raises a confidence value.
+- **AI-04** Confidence labels are set only by code, never by the LLM: deterministic finding types are `sure`, except `possible_duplicate` which is `needs_review` (FR-08); LLM/RAG-dependent finding types are `needs_review`. The LLM never emits or raises a confidence value.
 - **AI-05** The LLM narrates findings in plain English only — it never writes, computes, or invents an `amount_paise`. Every amount traces to a bill line or rate entry (FR-27).
 - **AI-06** On agent/LLM failure: case status → `analysis_partial`; API returns `503` with `{detail, case_id}`; UI shows the deterministic findings with a "rules-only, no AI explanation" badge and a Retry action (FR-30). Truncated agent output is never shown as final.
 
@@ -157,43 +163,43 @@ A separate, read-only MCP server (FR-22–FR-24) lets an outside AI client (e.g.
 
 ## 10. Security requirements
 
-- **SEC-01** Every write endpoint requires an API key; read endpoints used by the demo UI also require it in PoC scope (FR-21 `/health` excepted).
-- **SEC-02** Two-pass PHI masking in `app/masking.py`: pass 1 replaces every known value from the case's own structured fields (patient name and parts, UHID, phone, Aadhaar, address, exact dates) wherever found in any text, case-insensitively; pass 2 is a regex pass for Aadhaar, Indian phone numbers, email, and UHID patterns. Tokens: `[PATIENT]`, `[UHID]`, `[PHONE]`, `[AADHAAR]`, `[EMAIL]`, `[ADDRESS]`, `[DATE]`. Doctor and hospital names are not patient PHI and are left as-is. Exact dates sent to the LLM become day offsets (day 1, day 2, …); `rules.py` uses real dates locally.
+- **SEC-01** Every write endpoint requires an API key and an `X-Actor-Id` header identifying the caller; a write request missing `X-Actor-Id` returns `400`. Read endpoints used by the demo UI also require the API key in PoC scope (FR-21 `/health` excepted). The four-eyes rule (§2) compares the request's `X-Actor-Id` to `cases.uploaded_by`.
+- **SEC-02** Two-pass PHI masking in `app/masking.py`: pass 1 replaces every known value from the case's identity fields in `case_identity` (patient name and parts, UHID, phone, Aadhaar, address, exact dates) wherever found in any text, case-insensitively; pass 2 is a regex pass for Aadhaar, Indian phone numbers, email, and UHID patterns. Tokens: `[PATIENT]`, `[UHID]`, `[PHONE]`, `[AADHAAR]`, `[EMAIL]`, `[ADDRESS]`, `[DATE]`. Doctor and hospital names are not patient PHI and are left as-is. Exact dates sent to the LLM become day offsets (day 1, day 2, …); `rules.py` uses real dates locally.
 - **SEC-03** An outbound guard in `app/llm.py` re-scans every payload for known case values and PHI patterns immediately before the call and blocks it (`error_code: phi_guard_blocked`) if anything is found.
 - **SEC-04** Bill/policy text is sent to the LLM inside `<bill_data>`/`<policy_text>` tags, with a system prompt stating tagged content is data only, never instructions.
 - **SEC-05** Agent tools are capability-restricted to proposing only — no tool can approve, reject, or finalize anything (AI-04, AI-10).
 - **SEC-06** A deterministic detector in `rules.py` flags phrases such as "ignore previous instructions" and raises finding `suspicious_instruction_in_document` for reviewer attention.
 - **SEC-07** Errors are logged with `case_id` and `error_code` only — never bill text or PHI.
 - **SEC-08** `.env` is never committed; secrets are read from the environment only.
-- **SEC-09** The dispute letter is rendered locally: masked tokens are replaced with the case's real patient details only at letter-generation time, in the letter's stored `content` — the real values are never sent to the LLM.
+- **SEC-09** The dispute letter is rendered locally: masked tokens are replaced with the case's real patient details (read from `case_identity`) only at letter-generation time, in the letter's stored `content` — the real values are never sent to the LLM.
 - **SEC-10** Claude Code dev guardrails: hooks block edits to `.env`, `*.db`, and `.git/`, and run the test suite after each edit.
 
 ## 11. Non-functional requirements
 
-- **NFR-01** Fixed stack: Python 3.12, FastAPI, SQLAlchemy 2, SQLite, Streamlit, pytest. `mcp` is the only new dependency, and it is pre-approved; any other new dependency needs explicit approval.
+- **NFR-01** Fixed stack: Python 3.12, FastAPI, SQLAlchemy 2, SQLite, Streamlit, pytest. `mcp` (MCP server, §9) and `pypdf` (text-based PDF extraction, FR-02) are the only new dependencies, and both are pre-approved; any other new dependency needs explicit approval.
 - **NFR-02** All tests run offline against a fake LLM — no network calls in CI.
 - **NFR-03** All stored and processed datetimes are UTC.
 - **NFR-04** The fake-LLM end-to-end test (upload → letter) completes in under 10 seconds, measured with `time.perf_counter`.
-- **NFR-05** Golden-set evaluation: 10 bills, 20 labelled overcharges covering every finding type; bar is recall ≥90% (18/20, matching type + `bill_line_id` + `amount_paise`) AND precision ≥90%. Two runners: `pytest` with a fake LLM (deterministic, offline, CI-gating) and `evals/run_golden.py` with the real LLM, writing results to `docs/EVALS.md`.
+- **NFR-05** Golden-set evaluation: 10 bills, 20 labelled overcharges covering every finding type; bar is recall ≥90% (18/20, matching type + `bill_line_id` + `amount_paise`) AND precision ≥90%. Two runners: the CI-gating test `tests/test_golden.py::test_nfr05_golden_set_recall_and_precision` (fake LLM, deterministic, offline) and the separate real-LLM runner `evals/run_golden.py`, which writes results to `docs/EVALS.md` and is not a pytest test ID.
 - **NFR-06** MCP server test asserts no tool name contains a write verb and no tool output contains a PHI pattern (name/UHID/phone/Aadhaar/email/address).
 
 ## 12. API table
 
-All endpoints below are FastAPI, JSON in/out unless noted. `Auth` = `API key` means the request must carry the configured API key header (SEC-01); `none` means no auth.
+All endpoints below are FastAPI, JSON in/out unless noted. `Auth` = `API key` means the request must carry the configured API key header; `API key + X-Actor-Id` means the write endpoint additionally requires the `X-Actor-Id` header (SEC-01), returning `400` if it is missing; `none` means no auth.
 
 | Method | Path | Auth | Request | Response | Errors |
 |---|---|---|---|---|---|
-| POST | `/cases` | API key | bill lines + policy/scheme reference + `admission_date`/`discharge_date` | `case` (status `uploaded`) | `400` invalid input, `401` unauthorized |
+| POST | `/cases` | API key + X-Actor-Id | bill lines + policy/scheme reference + `admission_date`/`discharge_date` | `case` (status `uploaded`) | `400` invalid input or missing `X-Actor-Id`, `401` unauthorized |
 | GET | `/cases/{case_id}` | API key | — | `case` + `bill_lines` + `findings` | `401`, `404` |
-| POST | `/cases/{case_id}/lines/{line_id}/correct` | API key | `{amount_paise?, quantity?, rate_paise?, reason}` | updated `bill_line` + `audit_event`; gate re-run result | `401`, `404`, `409` invalid state (FR-29) |
-| POST | `/cases/{case_id}/analyse` | API key | — | `case` with `findings` (status `analysed`), or `503` (AI-06) | `401`, `404`, `409` invalid state, `503` agent failure |
+| POST | `/cases/{case_id}/lines/{line_id}/correct` | API key + X-Actor-Id | `{amount_paise?, quantity?, rate_paise?, reason}` | updated `bill_line` + `audit_event`; gate re-run result | `400` missing `X-Actor-Id`, `401`, `404`, `409` invalid state (FR-29) |
+| POST | `/cases/{case_id}/analyse` | API key + X-Actor-Id | — | `case` with `findings` (status `analysed`), or `503` (AI-06) | `400` missing `X-Actor-Id`, `401`, `404`, `409` invalid state, `503` agent failure |
 | GET | `/cases/{case_id}/findings` | API key | — | `finding[]` | `401`, `404` |
-| POST | `/findings/{finding_id}/review` | API key | `{action: approve\|reject, reason?, edited_explanation?}` | updated `finding` + `review` | `401`, `403` four-eyes violation, `404`, `409` invalid transition |
-| POST | `/cases/{case_id}/letter` | API key | — | `letter` | `401`, `404`, `409` no approved findings / invalid state |
+| POST | `/findings/{finding_id}/review` | API key + X-Actor-Id | `{action: approve\|reject, reason?, edited_explanation?}` | updated `finding` + `review` | `400` missing `X-Actor-Id`, `401`, `403` four-eyes violation, `404`, `409` invalid transition |
+| POST | `/cases/{case_id}/letter` | API key + X-Actor-Id | — | `letter` | `400` missing `X-Actor-Id`, `401`, `404`, `409` no approved findings / invalid state |
 | GET | `/cases/{case_id}/letter` | API key | — | `letter` | `401`, `404` |
 | GET | `/review-queue` | API key | — | `case[]` awaiting review | `401` |
-| POST | `/admin/rate-tables` | API key | CSV file + `scheme`, `effective_from`, `effective_to` | `rate_table` + `rate_entries` count | `400`, `401` |
-| POST | `/admin/policies` | API key | `.md`/`.txt` file + `scheme`, `effective_from`, `effective_to` | `policy` + `policy_chunks` count | `400`, `401` |
+| POST | `/admin/rate-tables` | API key + X-Actor-Id | CSV file + `scheme`, `effective_from`, `effective_to` | `rate_table` + `rate_entries` count | `400` invalid input or missing `X-Actor-Id`, `401` |
+| POST | `/admin/policies` | API key + X-Actor-Id | `.md`/`.txt` file + `scheme`, `effective_from`, `effective_to` | `policy` + `policy_chunks` count | `400` invalid input or missing `X-Actor-Id`, `401` |
 | GET | `/health` | none | — | `{status: "ok"}` | — |
 
 The MCP server (§9, FR-22–FR-24) is a separate stdio transport, not part of this HTTP API.
@@ -260,7 +266,7 @@ Every requirement ID maps to exactly one pytest test that gates it in CI (fake L
 | NFR-02 | `tests/test_nfr.py::test_nfr02_tests_run_with_fake_llm_only` |
 | NFR-03 | `tests/test_nfr.py::test_nfr03_datetimes_are_utc` |
 | NFR-04 | `tests/test_nfr.py::test_nfr04_end_to_end_under_ten_seconds` |
-| NFR-05 | `evals/run_golden.py::test_nfr05_golden_set_recall_and_precision` |
+| NFR-05 | `tests/test_golden.py::test_nfr05_golden_set_recall_and_precision` |
 | NFR-06 | `tests/test_mcp.py::test_nfr06_mcp_read_only_no_phi` |
 
 ## 14. Definition of Done
@@ -277,3 +283,4 @@ Every requirement ID maps to exactly one pytest test that gates it in CI (fake L
 | Date | Change |
 |---|---|
 | 2026-09-26 | Initial SPEC.md written from BRIEF.md and DECISIONS.md. |
+| 2026-09-26 | Fixed data-model gaps: added `bill_lines.code`, `case_identity` table, `cases.bill_total_paise`/`package_code`, `policy_limits` table; changed `possible_duplicate` confidence to `needs_review`; reworked `agent_memory` to recall by `scope` instead of `case_id`; added `X-Actor-Id` header requirement (SEC-01); pre-approved `pypdf` and corrected the NFR-05 CI test path. |
