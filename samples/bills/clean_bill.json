@@ -1,0 +1,58 @@
+{
+  "synthetic": "SYNTHETIC — not real patient data",
+  "header": {
+    "scheme": "PRIVATE",
+    "admission_date": "2026-06-01",
+    "discharge_date": "2026-06-03",
+    "bill_total_paise": 1260000,
+    "package_code": null,
+    "patient_name": "Test Patient One",
+    "uhid": "UHID-TEST-0001",
+    "phone": "9999900001",
+    "aadhaar": "123412341234",
+    "address": "123 Fake Street, Test City",
+    "date_of_birth": "1990-01-01"
+  },
+  "lines": [
+    {
+      "line_no": 1,
+      "description": "Private room",
+      "code": null,
+      "quantity": 2,
+      "rate_paise": 500000,
+      "amount_paise": 1000000,
+      "service_date": "2026-06-01",
+      "section": "Room Charges"
+    },
+    {
+      "line_no": 2,
+      "description": "Surgeon consultation",
+      "code": null,
+      "quantity": 1,
+      "rate_paise": 200000,
+      "amount_paise": 200000,
+      "service_date": "2026-06-01",
+      "section": "Doctor Fees"
+    },
+    {
+      "line_no": 3,
+      "description": "CBC test",
+      "code": "INV01",
+      "quantity": 1,
+      "rate_paise": 40000,
+      "amount_paise": 40000,
+      "service_date": "2026-06-02",
+      "section": "Investigations"
+    },
+    {
+      "line_no": 4,
+      "description": "Tab Paracetamol 500mg",
+      "code": null,
+      "quantity": 10,
+      "rate_paise": 2000,
+      "amount_paise": 20000,
+      "service_date": "2026-06-02",
+      "section": "Pharmacy"
+    }
+  ]
+}

@@ -1,12 +1,17 @@
 """SPEC §13 functional tests (fake LLM only, offline; NFR-02). All data is SYNTHETIC."""
+import io
+import json
 from datetime import date
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
 
+from app.extract import ExtractionError, categorise, extract_json, extract_pdf, rupees_to_paise
+from app.llm import FakeProvider
 from app.models import Finding
 from app.rag import lookup_rate, search_policy
-from app.rules import compute_totals, extraction_gate, run_all_rules
+from app.rules import check_arithmetic, compute_totals, extraction_gate, run_all_rules
 from factories import (
     ADMISSION,
     DAY2,
@@ -18,6 +23,48 @@ from factories import (
     make_rate_table,
     of_type,
 )
+
+SAMPLE_BILLS = Path(__file__).resolve().parent.parent / "samples" / "bills"
+
+
+def _pdf_escape(text: str) -> str:
+    return text.replace("\\", r"\\").replace("(", r"\(").replace(")", r"\)")
+
+
+def _tiny_pdf(lines: list[str]) -> bytes:
+    """Hand-write a minimal one-page, text-based PDF (Helvetica, one Tj per line). No new
+    dependency; used to exercise extract_pdf's deterministic path offline. (FR-02)"""
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >>"
+        b" /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    parts = []
+    y = 720
+    for text_line in lines:
+        parts.append(f"BT /F1 10 Tf 40 {y} Td ({_pdf_escape(text_line)}) Tj ET".encode("latin-1"))
+        y -= 14
+    content = b"\n".join(parts)
+    objs.append(b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream")
+
+    out = io.BytesIO()
+    out.write(b"%PDF-1.4\n")
+    offsets = []
+    for i, obj in enumerate(objs, start=1):
+        offsets.append(out.tell())
+        out.write(f"{i} 0 obj\n".encode())
+        out.write(obj)
+        out.write(b"\nendobj\n")
+    xref_offset = out.tell()
+    n = len(objs) + 1
+    out.write(f"xref\n0 {n}\n".encode())
+    out.write(b"0000000000 65535 f \n")
+    for off in offsets:
+        out.write(f"{off:010d} 00000 n \n".encode())
+    out.write(f"trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF".encode())
+    return out.getvalue()
 
 
 def test_fr05_rate_lookup_is_exact_code_match(db_session):
@@ -466,3 +513,93 @@ def test_fr25_rate_above_schedule_amount(db_session):
     )
     assert compute_totals(db_session, case.id).headline_paise == 15_000
     assert ADMISSION == case.admission_date
+
+
+def test_fr02_extracts_structured_lines():
+    """Deterministic JSON/PDF parsing, rupee-to-paise conversion, category mapping, and the
+    LLM fallback for messy columns — fallback output still passes the FR-03 gate. (FR-02)"""
+    clean = extract_json(json.loads((SAMPLE_BILLS / "clean_bill.json").read_text()))
+    assert clean.method == "json"
+    assert [l.category for l in clean.lines] == ["room", "doctor_fee", "investigation", "medicine"]
+    assert all(type(l.amount_paise) is int for l in clean.lines)
+    assert check_arithmetic(clean.lines, clean.header.bill_total_paise).passed
+    assert clean.identity.patient_name == "Test Patient One"
+
+    messy = extract_json(json.loads((SAMPLE_BILLS / "messy_bill.json").read_text()))
+    assert messy.method == "json"
+    assert check_arithmetic(messy.lines, messy.header.bill_total_paise).passed
+    assert messy.lines[1].description == "Misc charges"
+    dup_a, dup_b = messy.lines[2], messy.lines[3]
+    assert (dup_a.description, dup_a.rate_paise, dup_a.service_date) == (
+        dup_b.description, dup_b.rate_paise, dup_b.service_date
+    )
+
+    assert rupees_to_paise("1,250.50") == 125_050
+    assert rupees_to_paise("₹ 40") == 4_000
+    assert rupees_to_paise("0.5") == 50
+    with pytest.raises(ExtractionError):
+        rupees_to_paise("12.345")
+
+    assert categorise("Room Charges", None) == "room"
+    assert categorise(None, "INV07") == "investigation"
+    assert categorise("Something Unknown", "ZZZ99") is None
+
+    pdf_bytes = _tiny_pdf(
+        [
+            "Scheme: PRIVATE",
+            "Admission Date: 01/07/2026",
+            "Discharge Date: 03/07/2026",
+            "Grand Total: 60000",
+            "Investigations",
+            "1 CBC test INV01 1 40000 40000 01/07/2026",
+            "2 LFT INV02 1 20000 20000 01/07/2026",
+        ]
+    )
+    fake_unused = FakeProvider()
+    pdf_bill = extract_pdf(pdf_bytes, provider=fake_unused)
+    assert pdf_bill.method == "pdf"
+    assert fake_unused.calls == []
+    assert [l.code for l in pdf_bill.lines] == ["INV01", "INV02"]
+    assert [l.category for l in pdf_bill.lines] == ["investigation", "investigation"]
+    assert check_arithmetic(pdf_bill.lines, pdf_bill.header.bill_total_paise).passed
+
+    fallback_pdf = _tiny_pdf(
+        [
+            "Scheme: PRIVATE",
+            "Admission Date: 01/07/2026",
+            "Discharge Date: 03/07/2026",
+            "Grand Total: 150",
+            "Patient Name: Test Patient Three",
+            "Pharmacy bundle dispensed on 01/07/2026, see attached invoice for details.",
+        ]
+    )
+    fake_llm = FakeProvider()
+    fake_llm.queue(
+        json.dumps(
+            {
+                "lines": [
+                    {
+                        "line_no": "1",
+                        "description": "Tab X",
+                        "code": None,
+                        "quantity": "10",
+                        "rate": "15",
+                        "amount": "150",
+                        "service_day": "day 1",
+                        "section": "Pharmacy",
+                    }
+                ]
+            }
+        )
+    )
+    fallback_bill = extract_pdf(fallback_pdf, provider=fake_llm)
+    assert fallback_bill.method == "llm_fallback"
+    assert len(fake_llm.calls) == 1
+    payload = fake_llm.calls[0]["user"]
+    assert "<bill_data>" in payload
+    assert "Test Patient Three" not in payload
+    assert "01/07/2026" not in payload
+    [f_line] = fallback_bill.lines
+    assert (f_line.rate_paise, f_line.amount_paise, f_line.category) == (1_500, 15_000, "medicine")
+    assert f_line.service_date == date(2026, 7, 1)
+    assert check_arithmetic(fallback_bill.lines, fallback_bill.header.bill_total_paise).passed

@@ -1,0 +1,58 @@
+{
+  "synthetic": "SYNTHETIC — not real patient data",
+  "header": {
+    "scheme": "PRIVATE",
+    "admission_date": "2026-06-10",
+    "discharge_date": "2026-06-11",
+    "bill_total_paise": 612000,
+    "package_code": null,
+    "patient_name": "Test Patient Two",
+    "uhid": "UHID-TEST-0002",
+    "phone": "9999900002",
+    "aadhaar": "432143214321",
+    "address": "456 Fake Avenue, Test City",
+    "date_of_birth": "1985-05-05"
+  },
+  "lines": [
+    {
+      "line_no": 1,
+      "description": "Private room",
+      "code": null,
+      "quantity": 1,
+      "rate_paise": 500000,
+      "amount_paise": 500000,
+      "service_date": "2026-06-10",
+      "section": "Room Charges"
+    },
+    {
+      "line_no": 2,
+      "description": "Misc charges",
+      "code": null,
+      "quantity": 1,
+      "rate_paise": 12000,
+      "amount_paise": 12000,
+      "service_date": "2026-06-10",
+      "section": "Other Charges"
+    },
+    {
+      "line_no": 3,
+      "description": "Inj Ceftriaxone 1g",
+      "code": null,
+      "quantity": 1,
+      "rate_paise": 50000,
+      "amount_paise": 50000,
+      "service_date": "2026-06-10",
+      "section": "Pharmacy"
+    },
+    {
+      "line_no": 4,
+      "description": "Inj Ceftriaxone 1g",
+      "code": null,
+      "quantity": 1,
+      "rate_paise": 50000,
+      "amount_paise": 50000,
+      "service_date": "2026-06-10",
+      "section": "Pharmacy"
+    }
+  ]
+}

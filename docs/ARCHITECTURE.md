@@ -42,6 +42,7 @@ graph TD
     services --> masking
     services --> models
     extract --> llm
+    extract --> models
     agent --> llm
     agent --> rules
     agent --> rag
