@@ -1,4 +1,5 @@
 """SPEC §13 functional tests (fake LLM only, offline; NFR-02). All data is SYNTHETIC."""
+import inspect
 import io
 import json
 from datetime import date
@@ -6,16 +7,26 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
+from app import masking, services
 from app.extract import ExtractionError, categorise, extract_json, extract_pdf, rupees_to_paise
 from app.letters import DRAFT_FOOTER, NoApprovedFindings, format_rupees, render_letter
 from app.llm import FakeProvider
-from app.models import Finding
+from app.models import AgentMemory, AuditEvent, Case, Finding
 from app.rag import lookup_rate, search_policy
-from app.rules import check_arithmetic, compute_totals, extraction_gate, letter_total, run_all_rules
+from app.rules import (
+    check_arithmetic,
+    compute_totals,
+    current_findings,
+    extraction_gate,
+    letter_total,
+    run_all_rules,
+)
 from factories import (
     ADMISSION,
     DAY2,
+    analyse_success,
     entry,
     line,
     line_id,
@@ -23,6 +34,10 @@ from factories import (
     make_policy,
     make_rate_table,
     of_type,
+    queue_steps,
+    recall_step,
+    submit_step,
+    svc_case,
 )
 
 SAMPLE_BILLS = Path(__file__).resolve().parent.parent / "samples" / "bills"
@@ -694,3 +709,425 @@ def test_fr02_extracts_structured_lines():
     assert (f_line.rate_paise, f_line.amount_paise, f_line.category) == (1_500, 15_000, "medicine")
     assert f_line.service_date == date(2026, 7, 1)
     assert check_arithmetic(fallback_bill.lines, fallback_bill.header.bill_total_paise).passed
+
+
+def test_fr01_upload_creates_case(db_session):
+    """create_case stores the case (status uploaded, then the gate runs in the same call),
+    its bill lines and its identity, with an audit event for the create. A gate mismatch
+    ends extraction_mismatch, with no findings run. (FR-01)"""
+    policy = make_policy(db_session)
+    case = svc_case(
+        db_session, policy,
+        [line("X-ray chest", 50_000), line("CBC", 30_000, quantity=2)],
+        identity={"patient_name": "Test Patient", "phone": "9999900001"},
+    )
+    assert case.status == "extracted"
+    assert case.uploaded_by == "uploader-1"
+    assert case.patient_ref.startswith("SYN-")
+    assert len(case.bill_lines) == 2
+
+    identity = masking.load_identity(db_session, case.id)
+    assert identity.patient_name == "Test Patient"
+    assert identity.phone == "9999900001"
+
+    events = db_session.query(AuditEvent).filter_by(entity_type="case", entity_id=case.id).all()
+    assert any(e.action == "create" for e in events)
+    assert any(e.action == "status_change" for e in events)  # the gate transition
+
+    mismatch = svc_case(db_session, policy, [line("X-ray chest", 50_000, amount_paise=60_000)])
+    assert mismatch.status == "extraction_mismatch"
+    assert current_findings(db_session, mismatch.id) == []
+
+    from app.extract import BillHeader, ExtractedBill, ExtractedLine, IdentityFields
+
+    bad_bill = ExtractedBill(
+        header=BillHeader(
+            scheme="PMJAY", admission_date=ADMISSION, discharge_date=ADMISSION,
+            bill_total_paise=50_000, package_code=None,
+        ),
+        lines=[
+            ExtractedLine(
+                line_no=1, description="X-ray", code=None, quantity=1, rate_paise=50_000,
+                amount_paise=50_000, service_date=ADMISSION, category=None,
+            )
+        ],
+        identity=IdentityFields(),
+        method="json",
+    )
+    with pytest.raises(services.BadRequest):  # scheme mismatch against the PRIVATE policy
+        services.create_case(db_session, bad_bill, policy.id, "uploader-1")
+    with pytest.raises(services.BadRequest):  # unknown policy_id
+        services.create_case(db_session, bad_bill, 999_999, "uploader-1")
+
+
+def test_fr04_correction_logs_audit_event(db_session):
+    """A correction is audited with old/new numeric values and a masked reason; from
+    extraction_mismatch it only re-runs the gate; from a post-analysis state it supersedes
+    every proposed finding, bumps analysis_run, and re-gates; and it is refused once a
+    finding is approved. (FR-04)"""
+    make_rate_table(db_session, scheme="PRIVATE", entries=[{"code": "PROC1", "amount_paise": 100_000}])
+    policy = make_policy(db_session, scheme="PRIVATE")
+
+    mismatch = svc_case(
+        db_session, policy, [line("Consultation", 100_000, amount_paise=90_000)],
+        bill_total_paise=100_000,  # so only the line-level check fails, not the totals check
+        identity={"patient_name": "Ram Mehta", "phone": "9876543210"},
+    )
+    assert mismatch.status == "extraction_mismatch"
+    bad_line = mismatch.bill_lines[0]
+
+    updated, gate = services.correct_line(
+        db_session, mismatch.id, bad_line.id, {"amount_paise": 100_000},
+        reason="Fixed amount for Ram Mehta, phone 9876543210", actor_id="uploader-1",
+    )
+    assert gate.passed
+    assert mismatch.status == "extracted"
+    assert updated.amount_paise == 100_000
+    assert updated.corrected is True
+    assert updated.corrected_at is not None
+
+    audit = (
+        db_session.query(AuditEvent)
+        .filter_by(entity_type="bill_line", entity_id=bad_line.id, action="correct")
+        .one()
+    )
+    old_value, new_value = json.loads(audit.old_value), json.loads(audit.new_value)
+    assert old_value == {"amount_paise": 90_000}
+    assert new_value["amount_paise"] == 100_000
+    assert "Ram" not in new_value["reason"] and "9876543210" not in new_value["reason"]
+    assert masking.scan(audit.old_value, None) == [] and masking.scan(audit.new_value, None) == []
+
+    case = svc_case(db_session, policy, [line("Consultation", 150_000, code="PROC1")])
+    case = analyse_success(db_session, case)
+    assert case.status == "analysed"
+    assert case.analysis_run == 1
+    [finding] = current_findings(db_session, case.id)
+    finding_id = finding.id
+
+    corrected_line, gate2 = services.correct_line(
+        db_session, case.id, case.bill_lines[0].id, {"rate_paise": 160_000},
+        reason="corrected rate", actor_id="uploader-1",
+    )
+    assert case.analysis_run == 2
+    superseded = db_session.get(Finding, finding_id)
+    assert superseded.status == "superseded"
+    assert case.status in ("extracted", "extraction_mismatch")
+
+    # approving a finding, then correcting, is refused
+    case2 = svc_case(db_session, policy, [line("Consultation", 150_000, code="PROC1")])
+    case2 = analyse_success(db_session, case2)
+    [f2] = current_findings(db_session, case2.id)
+    services.review_finding(db_session, f2.id, "approve", None, None, actor_id="reviewer-1")
+    with pytest.raises(services.Conflict):
+        services.correct_line(
+            db_session, case2.id, case2.bill_lines[0].id, {"rate_paise": 170_000},
+            reason="try again", actor_id="uploader-1",
+        )
+
+
+def test_fr17_review_edits_explanation_not_amount(db_session):
+    """A reviewer may edit only a finding's explanation, never its amount; review_finding
+    takes no amount parameter at all. The uploader is refused by the four-eyes rule; the
+    case moves in_review -> approved when something is approved, or -> closed_no_findings
+    when everything is rejected. (FR-17, §2)"""
+    assert "amount" not in inspect.signature(services.review_finding).parameters
+    assert "amount_paise" not in inspect.signature(services.review_finding).parameters
+
+    make_rate_table(db_session, scheme="PRIVATE", entries=[{"code": "PROC1", "amount_paise": 100_000}])
+    policy = make_policy(db_session, scheme="PRIVATE")
+    case = svc_case(
+        db_session, policy, [line("Consultation", 150_000, code="PROC1")],
+        identity={"patient_name": "Ram Mehta"},
+    )
+    case = analyse_success(db_session, case)
+    [finding] = current_findings(db_session, case.id)
+    original_amount = finding.amount_paise
+
+    with pytest.raises(services.Forbidden):
+        services.review_finding(db_session, finding.id, "approve", None, "edited", actor_id="uploader-1")
+    forbidden_audit = (
+        db_session.query(AuditEvent).filter_by(action="four_eyes_denied", entity_id=case.id).all()
+    )
+    assert len(forbidden_audit) == 1
+
+    finding, review = services.review_finding(
+        db_session, finding.id, "approve", None, "Ram Mehta was billed above schedule.",
+        actor_id="reviewer-1",
+    )
+    assert finding.amount_paise == original_amount
+    assert "Ram" not in finding.explanation
+    db_session.refresh(case)
+    assert case.status == "approved"
+
+    # a second, all-rejected case ends closed_no_findings
+    case2 = svc_case(db_session, policy, [line("Consultation", 150_000, code="PROC1")])
+    case2 = analyse_success(db_session, case2)
+    [f2] = current_findings(db_session, case2.id)
+    services.review_finding(db_session, f2.id, "reject", "not an overcharge", None, actor_id="reviewer-1")
+    db_session.refresh(case2)
+    assert case2.status == "closed_no_findings"
+
+
+def test_fr18_rejection_reason_masked_and_recalled_in_memory(db_session):
+    """A rejection reason containing PHI is masked in both `reviews` and `agent_memory`,
+    keyed by finding_type:scheme; a later case sharing that scope recalls it during its
+    agent run. (FR-18)"""
+    make_rate_table(db_session, scheme="PRIVATE", entries=[{"code": "PROC1", "amount_paise": 100_000}])
+    policy = make_policy(db_session, scheme="PRIVATE")
+
+    case = svc_case(
+        db_session, policy, [line("Consultation", 150_000, code="PROC1")],
+        identity={"patient_name": "Ram Mehta", "phone": "9876543210"},
+    )
+    case = analyse_success(db_session, case)
+    [finding] = current_findings(db_session, case.id)
+
+    reason = "Ram Mehta (9876543210) confirmed this rate is contracted; not an overcharge."
+    finding, review = services.review_finding(
+        db_session, finding.id, "reject", reason, None, actor_id="reviewer-1",
+    )
+    assert "Ram" not in review.reason and "9876543210" not in review.reason
+
+    memory = db_session.query(AgentMemory).filter_by(source_review_id=review.id).one()
+    assert memory.scope == f"{finding.type}:PRIVATE"
+    assert "Ram" not in memory.reason and "9876543210" not in memory.reason
+
+    case2 = svc_case(db_session, policy, [line("Consultation", 150_000, code="PROC1")])
+    import app.llm as llm_module
+
+    original_backoff = llm_module.RETRY_BACKOFF_SECONDS
+    llm_module.RETRY_BACKOFF_SECONDS = 0
+    try:
+        forced_fail = FakeProvider()
+        forced_fail.time_out()
+        forced_fail.time_out()
+        with pytest.raises(services.Unavailable):
+            services.analyse(db_session, case2.id, "uploader-1", provider=forced_fail)
+        finding_ids = [f.id for f in current_findings(db_session, case2.id)]
+        fake = FakeProvider()
+        queue_steps(fake, recall_step(), submit_step(finding_ids))
+        services.analyse(db_session, case2.id, "uploader-1", provider=fake)
+    finally:
+        llm_module.RETRY_BACKOFF_SECONDS = original_backoff
+
+    payload_after_recall = fake.calls[-1]["user"]
+    assert memory.reason in payload_after_recall
+
+
+def test_fr20_review_queue_lists_pending_cases(db_session):
+    """The review queue lists only analysed/analysis_partial (awaiting first review) and
+    in_review cases. (FR-20)"""
+    make_rate_table(
+        db_session, scheme="PRIVATE",
+        entries=[{"code": "PROC1", "amount_paise": 100_000}, {"code": "PROC2", "amount_paise": 20_000}],
+    )
+    policy = make_policy(db_session, scheme="PRIVATE")
+
+    uploaded_case = svc_case(db_session, policy, [line("Consultation", 100_000, amount_paise=90_000)])
+    analysed_case = analyse_success(
+        db_session, svc_case(db_session, policy, [line("Consultation", 150_000, code="PROC1")])
+    )
+    in_review_case = analyse_success(
+        db_session, svc_case(
+            db_session, policy,
+            [line("Consultation", 150_000, code="PROC1"), line("Follow-up", 30_000, code="PROC2")],
+        )
+    )
+    findings = current_findings(db_session, in_review_case.id)
+    assert len(findings) == 2
+    services.review_finding(db_session, findings[0].id, "approve", None, None, actor_id="reviewer-1")
+    db_session.refresh(in_review_case)
+    assert in_review_case.status == "in_review"  # one finding still proposed
+
+    queue_ids = {c.id for c in services.review_queue(db_session)}
+    assert uploaded_case.id not in queue_ids
+    assert analysed_case.id in queue_ids
+    assert in_review_case.id in queue_ids
+
+
+def test_fr26_admin_loads_rate_table_and_policy(db_session):
+    """Admin loads a rate table (CSV) and a policy document (.md/.txt, optionally with
+    limits), both usable immediately by rag and rules, and both audited. Bad input and bad
+    limits are rejected with BadRequest. (FR-26, FR-28)"""
+    csv_text = "code,name,amount_paise,inclusions\nINV01,CBC,40000,\nPKG-A,Package A,300000,ward|nursing\n"
+    table, count = services.load_rate_table_csv(
+        db_session, csv_text, "PRIVATE", date(2026, 1, 1), None, "synthetic_private.csv", "admin-1",
+    )
+    assert count == 2
+    assert lookup_rate(db_session, "PRIVATE", "INV01", date(2026, 6, 1)).amount_paise == 40_000
+
+    policy_text = (
+        "# SYNTHETIC Room Policy\n\n"
+        "## Room rent\nRoom rent cap: room rent is payable up to the eligible daily limit.\n"
+    )
+    limits = {"sum_insured_paise": 50_000_000, "room_rent_cap_per_day_paise": 500_000, "copay_percent": 0}
+    policy, chunk_count = services.load_policy_document(
+        db_session, policy_text, "PRIVATE", date(2026, 1, 1), None, "room_policy.md", "admin-1",
+        limits=limits,
+    )
+    assert chunk_count >= 1
+    assert search_policy(db_session, policy.id, "PRIVATE", date(2026, 6, 1), "room rent cap")
+
+    rate_audit = db_session.query(AuditEvent).filter_by(entity_type="rate_table", entity_id=table.id).one()
+    policy_audit = db_session.query(AuditEvent).filter_by(entity_type="policy", entity_id=policy.id).one()
+    assert json.loads(rate_audit.new_value)["entry_count"] == 2
+    assert json.loads(policy_audit.new_value)["has_limits"] is True
+
+    case = svc_case(db_session, policy, [line("Private room", 650_000, quantity=2, category="room")])
+    [breach] = of_type(run_all_rules(db_session, case.id), "room_rent_cap_breach")
+    assert breach.amount_paise == 300_000
+
+    with pytest.raises(services.BadRequest):
+        services.load_rate_table_csv(
+            db_session, "not,a,valid,header\n1,2,3,4\n", "PRIVATE", date(2026, 1, 1), None,
+            "bad.csv", "admin-1",
+        )
+
+    base_limits = {"sum_insured_paise": 1, "copay_percent": 0}
+    bad_limits_cases = [
+        {**base_limits, "room_rent_cap_per_day_paise": 1, "room_rent_cap_percent_of_si": 1},  # both
+        {**base_limits},  # neither
+        {**base_limits, "room_rent_cap_per_day_paise": 1.5},  # float
+        {**base_limits, "room_rent_cap_per_day_paise": -1},  # negative
+        {**base_limits, "room_rent_cap_per_day_paise": 1, "unknown_key": 1},  # unknown key
+    ]
+    for bad_limits in bad_limits_cases:
+        with pytest.raises(services.BadRequest):
+            services.load_policy_document(
+                db_session, policy_text, "PRIVATE", date(2026, 1, 1), None, "room_policy.md",
+                "admin-1", limits=bad_limits,
+            )
+
+
+def test_fr27_every_finding_has_citation_and_traceable_amount(db_session):
+    """Every finding of a rich, agent-narrated case has a non-null citation document,
+    section and version, plus either a chunk or a rate_entry_id, and every non-null amount
+    references a bill_line_id or rate_entry_id. A raw insert with neither id set violates
+    the schema-level CHECK. (FR-27)"""
+    make_rate_table(
+        db_session,
+        entries=[
+            {"code": "PKG-CHOLE", "amount_paise": 3_000_000, "inclusions": ["ward", "nursing"]},
+            {"code": "NUR01", "amount_paise": 40_000},
+        ],
+    )
+    policy = make_policy(
+        db_session,
+        "# SYNTHETIC Exclusions\n\n## Exclusions\nSpectacles are excluded from cover.\n",
+        limits={"room_rent_cap_per_day_paise": 500_000},
+    )
+    case = svc_case(
+        db_session, policy,
+        [
+            line("Laparoscopic cholecystectomy", 2_950_000, code="PKG-CHOLE", category="ot"),
+            line("Nursing care", 50_000, quantity=2, code="NUR01"),
+            line("Private room", 600_000, quantity=2, category="room"),
+            line("Spectacles frame", 250_000),
+            line("Misc charges", 5_000),
+        ],
+    )
+    case = analyse_success(db_session, case)
+
+    findings = current_findings(db_session, case.id)
+    assert findings
+    for f in findings:
+        assert f.citation_document and f.citation_section and f.citation_version
+        assert f.citation_chunk is not None or f.rate_entry_id is not None
+        if f.amount_paise is not None:
+            assert f.bill_line_id is not None or f.rate_entry_id is not None
+
+    with pytest.raises(IntegrityError):
+        db_session.add(
+            Finding(
+                case_id=case.id, analysis_run=case.analysis_run, bill_line_id=None, rate_entry_id=None,
+                type="not_checked", confidence="needs_review", citation_document="x",
+                citation_section="x", citation_version="x",
+            )
+        )
+        db_session.flush()
+    db_session.rollback()
+
+
+def test_fr28_audit_event_on_every_state_change(db_session):
+    """A full journey (upload -> analyse -> review all -> letter) leaves a PHI-free audit
+    event for every case transition, every finding create and status change, the review
+    and the letter; AuditEvent exposes no update/delete path. (FR-28)"""
+    make_rate_table(db_session, scheme="PRIVATE", entries=[{"code": "PROC1", "amount_paise": 100_000}])
+    policy = make_policy(db_session, scheme="PRIVATE")
+    case = svc_case(
+        db_session, policy, [line("Consultation", 150_000, code="PROC1")],
+        identity={"patient_name": "Ram Mehta", "phone": "9876543210"},
+    )
+    case = analyse_success(db_session, case)
+    [finding] = current_findings(db_session, case.id)
+    finding, review = services.review_finding(
+        db_session, finding.id, "approve", None, None, actor_id="reviewer-1",
+    )
+    db_session.refresh(case)
+    assert case.status == "approved"
+    letter = services.generate_letter(db_session, case.id, "reviewer-1")
+
+    events = db_session.query(AuditEvent).all()
+    case_events = [e for e in events if e.entity_type == "case" and e.entity_id == case.id]
+    assert {json.loads(e.new_value).get("status") for e in case_events if e.action == "status_change"} >= {
+        "extracted", "analysed", "in_review", "approved", "letter_ready",
+    }
+    finding_events = [e for e in events if e.entity_type == "finding" and e.entity_id == finding.id]
+    assert any(e.action == "create" for e in finding_events)
+    assert any(e.action == "status_change" for e in finding_events)
+    assert any(e.entity_type == "review" and e.entity_id == review.id for e in events)
+    assert any(e.entity_type == "letter" and e.entity_id == letter.id for e in events)
+
+    for e in events:
+        for value in (e.old_value, e.new_value):
+            if value is not None:
+                assert masking.scan(value, None) == []
+                assert "Ram" not in value and "9876543210" not in value
+
+    assert not hasattr(services, "update_audit")
+    assert not hasattr(services, "delete_audit")
+
+
+def test_fr29_invalid_transition_returns_409(db_session):
+    """Every disallowed case/finding transition is rejected with Conflict (mapped to 409
+    at the HTTP layer). (FR-29)"""
+    make_rate_table(db_session, scheme="PRIVATE", entries=[{"code": "PROC1", "amount_paise": 100_000}])
+    policy = make_policy(db_session, scheme="PRIVATE")
+
+    mismatch = svc_case(db_session, policy, [line("Consultation", 100_000, amount_paise=90_000)])
+    with pytest.raises(services.Conflict):
+        services.analyse(db_session, mismatch.id, "uploader-1")
+
+    case = svc_case(db_session, policy, [line("Consultation", 150_000, code="PROC1")])
+    case = analyse_success(db_session, case)
+    [finding] = current_findings(db_session, case.id)
+    services.review_finding(db_session, finding.id, "approve", None, None, actor_id="reviewer-1")
+
+    with pytest.raises(services.Conflict):  # already approved
+        services.review_finding(db_session, finding.id, "approve", None, None, actor_id="reviewer-1")
+
+    superseded_case = svc_case(db_session, policy, [line("Consultation", 150_000, code="PROC1")])
+    superseded_case = analyse_success(db_session, superseded_case)
+    [f2] = current_findings(db_session, superseded_case.id)
+    services.correct_line(
+        db_session, superseded_case.id, superseded_case.bill_lines[0].id, {"rate_paise": 160_000},
+        reason="fix", actor_id="uploader-1",
+    )
+    with pytest.raises(services.Conflict):  # superseded, not proposed
+        services.review_finding(db_session, f2.id, "approve", None, None, actor_id="reviewer-1")
+
+    db_session.refresh(case)  # approved but no letter yet
+    letter_case = svc_case(db_session, policy, [line("Consultation", 150_000, code="PROC1")])
+    letter_case = analyse_success(db_session, letter_case)
+    with pytest.raises(services.Conflict):  # still in_review-eligible, no letter allowed
+        services.generate_letter(db_session, letter_case.id, "reviewer-1")
+
+    with pytest.raises(services.Conflict):
+        services.set_case_status(db_session, case, "uploaded", "reviewer-1")  # letter_ready-bound case not yet there
+    db_session.refresh(case)
+    services.generate_letter(db_session, case.id, "reviewer-1")
+    with pytest.raises(services.Conflict):
+        services.set_case_status(db_session, case, "uploaded", "reviewer-1")  # letter_ready -> uploaded
+
+    with pytest.raises(services.Conflict):
+        services.set_finding_status(db_session, finding, "rejected", "reviewer-1")  # approved -> rejected

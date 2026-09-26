@@ -3,6 +3,9 @@ import json
 from datetime import date, timedelta
 from typing import Optional
 
+from app import rules, services
+from app.extract import BillHeader, ExtractedBill, ExtractedLine, IdentityFields
+from app.llm import FakeProvider
 from app.models import (
     AgentMemory,
     BillLine,
@@ -130,6 +133,50 @@ def make_case(
     return case
 
 
+def svc_case(
+    session,
+    policy: Policy,
+    lines: list[dict],
+    package_code: Optional[str] = None,
+    bill_total_paise: Optional[int] = None,
+    identity: Optional[dict] = None,
+    uploaded_by: str = "uploader-1",
+) -> Case:
+    """Build a case through services.create_case (not a raw insert), so its bill lines,
+    identity and initial audit/gate transition all go through the real write path. Bill
+    total defaults to the sum of line amounts so the extraction gate passes. `identity`
+    is an optional dict of IdentityFields kwargs (patient_name, uhid, phone, aadhaar,
+    address, date_of_birth). (FR-01)"""
+    total = sum(l["amount_paise"] for l in lines) if bill_total_paise is None else bill_total_paise
+    header = BillHeader(
+        scheme=policy.scheme,
+        admission_date=ADMISSION,
+        discharge_date=ADMISSION + timedelta(days=4),
+        bill_total_paise=total,
+        package_code=package_code,
+    )
+    extracted_lines = [
+        ExtractedLine(
+            line_no=no,
+            description=fields["description"],
+            code=fields.get("code"),
+            quantity=fields["quantity"],
+            rate_paise=fields["rate_paise"],
+            amount_paise=fields["amount_paise"],
+            service_date=fields["service_date"],
+            category=fields.get("category"),
+        )
+        for no, fields in enumerate(lines, start=1)
+    ]
+    bill = ExtractedBill(
+        header=header,
+        lines=extracted_lines,
+        identity=IdentityFields(**(identity or {})),
+        method="json",
+    )
+    return services.create_case(session, bill, policy.id, uploaded_by)
+
+
 def of_type(findings, type_: str) -> list:
     return [f for f in findings if f.type == type_]
 
@@ -142,6 +189,43 @@ def queue_steps(fake, *steps: dict) -> None:
     """Queue a sequence of scripted ReAct turns ({thought, tool, input}) on a FakeProvider."""
     for step in steps:
         fake.queue(json.dumps(step))
+
+
+def recall_step() -> dict:
+    return {"thought": "recall first", "tool": "recall_reviewer_feedback", "input": {}}
+
+
+def submit_step(finding_ids: list[int], explanation: str = "Narrated.") -> dict:
+    return {
+        "thought": "done",
+        "tool": "submit_findings",
+        "input": {"findings": [{"finding_id": fid, "explanation": explanation} for fid in finding_ids]},
+    }
+
+
+def analyse_success(db, case: Case, actor_id: str = "uploader-1", explanation: str = "Narrated.") -> Case:
+    """Drive services.analyse to a successful `analysed` state offline, without needing to
+    know finding ids in advance: force analysis_partial first (which still computes and
+    commits the rules findings), then retry with a script built from the now-known ids.
+    (AI-02, AI-06)"""
+    import app.llm as llm_module
+
+    original_backoff = llm_module.RETRY_BACKOFF_SECONDS
+    llm_module.RETRY_BACKOFF_SECONDS = 0
+    try:
+        forced_fail = FakeProvider()
+        forced_fail.time_out()
+        forced_fail.time_out()
+        try:
+            services.analyse(db, case.id, actor_id, provider=forced_fail)
+        except services.Unavailable:
+            pass
+        finding_ids = [f.id for f in rules.current_findings(db, case.id)]
+        ok = FakeProvider()
+        queue_steps(ok, recall_step(), submit_step(finding_ids, explanation))
+        return services.analyse(db, case.id, actor_id, provider=ok)
+    finally:
+        llm_module.RETRY_BACKOFF_SECONDS = original_backoff
 
 
 def make_memory(session, case: Case, finding_type: str, reason: str, scheme: Optional[str] = None) -> AgentMemory:

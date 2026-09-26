@@ -2,6 +2,7 @@
 import pytest
 from pydantic import BaseModel
 
+from app import services
 from app.agent import MAX_STEPS, TOOL_RECALL, TOOL_SUBMIT, AgentError, run_agent
 from app.llm import (
     AI_INVALID_OUTPUT,
@@ -12,8 +13,17 @@ from app.llm import (
     call_llm,
 )
 from app.models import CaseIdentity, Finding
-from app.rules import run_all_rules
-from factories import line, make_case, make_policy, make_rate_table, queue_steps
+from app.rules import current_findings, run_all_rules
+from factories import (
+    line,
+    make_case,
+    make_policy,
+    make_rate_table,
+    queue_steps,
+    recall_step,
+    submit_step,
+    svc_case,
+)
 
 
 class _Out(BaseModel):
@@ -43,12 +53,14 @@ def test_ai01_llm_wrapper_single_entrypoint():
     assert fake.calls[0]["timeout_s"] == 120
 
 
-def test_ai02_timeout_one_retry_then_analysis_partial():
+def test_ai02_timeout_one_retry_then_analysis_partial(db_session):
     """120s timeout, one retry with backoff, then hard-fail. (AI-02)
 
-    This covers only the llm-level slice: exactly 2 provider calls, then LLMError.
-    The case-status/503 side of AI-02/AI-06 belongs to app/agent.py and app/routes.py,
-    neither of which exists yet; extend this test when they do, without renaming it.
+    The llm-level slice: exactly 2 provider calls, then LLMError. Plus the case-status/503
+    side of AI-02/AI-06: services.analyse commits the rules findings first, then on agent
+    failure raises Unavailable(case_id) and moves the case to analysis_partial without
+    recomputing them; a retry with a working script succeeds to analysed, keeping the same
+    finding ids.
     """
     fake = FakeProvider()
     fake.time_out()
@@ -65,6 +77,29 @@ def test_ai02_timeout_one_retry_then_analysis_partial():
 
     assert exc.value.error_code == AI_UNAVAILABLE
     assert len(fake.calls) == 2
+
+    make_rate_table(db_session, scheme="PRIVATE", entries=[{"code": "PROC1", "amount_paise": 100_000}])
+    policy = make_policy(db_session, scheme="PRIVATE")
+    case = svc_case(db_session, policy, [line("Consultation", 150_000, code="PROC1")])
+
+    failing = FakeProvider()
+    failing.time_out()
+    failing.time_out()
+    with pytest.raises(services.Unavailable) as exc:
+        services.analyse(db_session, case.id, "uploader-1", provider=failing)
+    assert exc.value.case_id == case.id
+    assert exc.value.error_code == AI_UNAVAILABLE
+    db_session.refresh(case)
+    assert case.status == "analysis_partial"
+
+    findings_before = current_findings(db_session, case.id)
+    assert len(findings_before) == 1  # rules findings committed on the first (failed) run
+
+    ok = FakeProvider()
+    queue_steps(ok, recall_step(), submit_step([f.id for f in findings_before]))
+    result = services.analyse(db_session, case.id, "uploader-1", provider=ok)
+    assert result.status == "analysed"
+    assert [f.id for f in current_findings(db_session, case.id)] == [f.id for f in findings_before]
 
 
 def test_ai03_llm_output_schema_enforced():
