@@ -3,7 +3,18 @@ import json
 from datetime import date, timedelta
 from typing import Optional
 
-from app.models import BillLine, Case, Policy, PolicyChunk, PolicyLimits, RateEntry, RateTable
+from app.models import (
+    AgentMemory,
+    BillLine,
+    Case,
+    Finding,
+    Policy,
+    PolicyChunk,
+    PolicyLimits,
+    RateEntry,
+    RateTable,
+    Review,
+)
 from app.rag import chunk_policy
 
 ADMISSION = date(2026, 6, 1)
@@ -125,3 +136,46 @@ def of_type(findings, type_: str) -> list:
 
 def line_id(case: Case, line_no: int) -> int:
     return next(l.id for l in case.bill_lines if l.line_no == line_no)
+
+
+def queue_steps(fake, *steps: dict) -> None:
+    """Queue a sequence of scripted ReAct turns ({thought, tool, input}) on a FakeProvider."""
+    for step in steps:
+        fake.queue(json.dumps(step))
+
+
+def make_memory(session, case: Case, finding_type: str, reason: str, scheme: Optional[str] = None) -> AgentMemory:
+    """A synthetic rejection lesson: Finding -> Review -> AgentMemory, seeded directly (FR-18).
+
+    The seed finding is placed on a negative, decrementing analysis_run so it never
+    collides with the case's real (positive) current-run findings under the
+    (case_id, analysis_run, bill_line_id, type) unique constraint.
+    """
+    line = case.bill_lines[0]
+    seed_run = -(session.query(AgentMemory).count() + 1)
+    finding = Finding(
+        case_id=case.id,
+        analysis_run=seed_run,
+        bill_line_id=line.id,
+        type=finding_type,
+        confidence="needs_review",
+        amount_paise=line.amount_paise,
+        citation_document="BillShield rules",
+        citation_section="FR-18",
+        citation_version="2026-09-26",
+        status="rejected",
+    )
+    session.add(finding)
+    session.flush()
+    review = Review(finding_id=finding.id, reviewer_id="reviewer-1", action="reject", reason=reason)
+    session.add(review)
+    session.flush()
+    memory = AgentMemory(
+        scope=f"{finding_type}:{scheme or case.scheme}",
+        finding_type=finding_type,
+        reason=reason,
+        source_review_id=review.id,
+    )
+    session.add(memory)
+    session.commit()
+    return memory

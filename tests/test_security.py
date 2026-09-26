@@ -6,11 +6,12 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel
 
+from app.agent import MAX_STEPS, TOOL_INPUTS, TOOL_SUBMIT, AgentError, run_agent
 from app.llm import DATA_ONLY_RULE, PHI_GUARD_BLOCKED, FakeProvider, LLMError, call_llm
 from app.masking import dates_to_day_offsets, load_identity, mask_text, scan
-from app.models import CaseIdentity
+from app.models import Case, CaseIdentity, Finding
 from app.rules import INJECTION_PATTERNS, run_all_rules
-from factories import line, line_id, make_case, make_policy, of_type
+from factories import line, line_id, make_case, make_policy, make_rate_table, of_type, queue_steps
 
 SPEC = Path(__file__).resolve().parent.parent / "docs" / "SPEC.md"
 
@@ -218,3 +219,41 @@ def test_sec04_bill_text_tagged_as_data():
     assert "<bill_data>" in sent_user and "Paracetamol 500mg x10" in sent_user
     assert "<policy_text>" in sent_user and "Generic drugs covered up to MRP." in sent_user
     assert DATA_ONLY_RULE in sent_system
+
+
+def test_sec05_agent_tools_cannot_finalize(db_session):
+    """Agent tools are capability-restricted to proposing only: no tool name can approve,
+    reject or finalize anything, and a run can never commit or change finding/case status
+    even when the model keeps trying to smuggle one in. (SEC-05, AI-04, AI-10)"""
+    banned = ("approve", "reject", "finalize", "finalise", "send", "update", "delete")
+    for name in TOOL_INPUTS:
+        assert not any(word in name for word in banned), name
+
+    make_rate_table(db_session, scheme="PRIVATE", entries=[{"code": "PROC1", "amount_paise": 100_000}])
+    policy = make_policy(db_session, scheme="PRIVATE")
+    case = make_case(db_session, policy, [line("Consultation", rate_paise=150_000, code="PROC1")])
+    findings = run_all_rules(db_session, case.id)
+    db_session.commit()
+    finding_id = findings[0].id
+
+    finalizing_submit = {
+        "thought": "t",
+        "tool": TOOL_SUBMIT,
+        "input": {"findings": [{"finding_id": finding_id, "explanation": "x", "status": "approved"}]},
+    }
+    fake = FakeProvider()
+    queue_steps(
+        fake,
+        {"thought": "t", "tool": "recall_reviewer_feedback", "input": {}},
+        *([finalizing_submit] * (MAX_STEPS - 1)),
+    )
+
+    with pytest.raises(AgentError) as exc:
+        run_agent(db_session, case.id, provider=fake)
+    assert exc.value.error_code == "max_steps"
+
+    db_session.rollback()
+    refreshed = db_session.get(Finding, finding_id)
+    assert refreshed.status == "proposed"
+    assert refreshed.explanation is None
+    assert db_session.get(Case, case.id).status == "uploaded"
