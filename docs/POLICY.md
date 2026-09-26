@@ -37,7 +37,7 @@ These rules are binding on all code, tests, data, prompts and commits. Each rule
 - Dev hooks block edits to `.env`, `*.db` and `.git/`, and run tests after each edit (SEC-10). Do not bypass them.
 
 ## 7. Dependency policy
-- Allowed: the NFR-01 stack (Python 3.13, FastAPI, SQLAlchemy 2, SQLite, Streamlit, pytest) plus the pre-approved `mcp`, `pypdf`, `uvicorn`, `httpx` and `python-dotenv`.
+- Allowed: the NFR-01 stack (Python 3.13, FastAPI, SQLAlchemy 2, SQLite, Streamlit, pytest, pydantic v2 — a FastAPI dependency already pulled in, not a new one) plus the pre-approved `mcp`, `pypdf`, `uvicorn`, `httpx` and `python-dotenv`.
 - Any other dependency needs explicit approval from the project owner before it is added.
 
 ## 8. When a rule and a request conflict
