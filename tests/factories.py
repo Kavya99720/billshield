@@ -1,0 +1,127 @@
+"""SYNTHETIC test data builders for functional, rules and security tests. No real patient data."""
+import json
+from datetime import date, timedelta
+from typing import Optional
+
+from app.models import BillLine, Case, Policy, PolicyChunk, PolicyLimits, RateEntry, RateTable
+from app.rag import chunk_policy
+
+ADMISSION = date(2026, 6, 1)
+DAY2 = ADMISSION + timedelta(days=1)
+
+
+def make_rate_table(session, scheme: str = "PRIVATE", entries=(), version: str = "2026.1") -> RateTable:
+    """entries: dicts with code, amount_paise and optional inclusions (list of patterns)."""
+    table = RateTable(
+        scheme=scheme,
+        name=f"SYNTHETIC {scheme} rates",
+        version=version,
+        effective_from=date(2026, 1, 1),
+        effective_to=date(2026, 12, 31),
+        source_file=f"synthetic_{scheme.lower()}.csv",
+    )
+    session.add(table)
+    session.flush()
+    for e in entries:
+        inclusions = e.get("inclusions")
+        session.add(
+            RateEntry(
+                rate_table_id=table.id,
+                code=e["code"],
+                name=e.get("name", e["code"]),
+                amount_paise=e["amount_paise"],
+                inclusions=json.dumps(inclusions) if inclusions else None,
+                effective_from=table.effective_from,
+                effective_to=table.effective_to,
+            )
+        )
+    session.commit()
+    return table
+
+
+def entry(table: RateTable, code: str) -> RateEntry:
+    return next(e for e in table.rate_entries if e.code == code)
+
+
+def make_policy(
+    session,
+    text: str = "",
+    scheme: str = "PRIVATE",
+    title: str = "SYNTHETIC policy",
+    limits: Optional[dict] = None,
+) -> Policy:
+    """limits: PolicyLimits fields; exactly one cap form must be given."""
+    policy = Policy(
+        scheme=scheme,
+        title=title,
+        version="v1",
+        effective_from=date(2026, 1, 1),
+        effective_to=date(2026, 12, 31),
+        source_file=f"{title}.md",
+    )
+    session.add(policy)
+    session.flush()
+    for section, index, chunk_text in chunk_policy(text):
+        session.add(
+            PolicyChunk(policy_id=policy.id, section=section, chunk_index=index, text=chunk_text)
+        )
+    if limits is not None:
+        fields = {"sum_insured_paise": 50_000_000, "copay_percent": 0, **limits}
+        session.add(PolicyLimits(policy_id=policy.id, **fields))
+    session.commit()
+    return policy
+
+
+def line(
+    description: str,
+    rate_paise: int,
+    quantity: int = 1,
+    code: Optional[str] = None,
+    category: Optional[str] = None,
+    service_date: date = ADMISSION,
+    amount_paise: Optional[int] = None,
+) -> dict:
+    return dict(
+        description=description,
+        rate_paise=rate_paise,
+        quantity=quantity,
+        code=code,
+        category=category,
+        service_date=service_date,
+        amount_paise=rate_paise * quantity if amount_paise is None else amount_paise,
+    )
+
+
+def make_case(
+    session,
+    policy: Policy,
+    lines: list[dict],
+    package_code: Optional[str] = None,
+    bill_total_paise: Optional[int] = None,
+) -> Case:
+    """Bill total defaults to the sum of line amounts, so the extraction gate passes."""
+    total = sum(l["amount_paise"] for l in lines) if bill_total_paise is None else bill_total_paise
+    case = Case(
+        patient_ref="SYN-0001",
+        scheme=policy.scheme,
+        policy_id=policy.id,
+        package_code=package_code,
+        admission_date=ADMISSION,
+        discharge_date=ADMISSION + timedelta(days=4),
+        bill_total_paise=total,
+        uploaded_by="uploader-1",
+    )
+    session.add(case)
+    session.flush()
+    for no, fields in enumerate(lines, start=1):
+        session.add(BillLine(case_id=case.id, line_no=no, **fields))
+    session.commit()
+    return case
+
+
+def of_type(findings, type_: str) -> list:
+    return [f for f in findings if f.type == type_]
+
+
+def line_id(case: Case, line_no: int) -> int:
+    return next(l.id for l in case.bill_lines if l.line_no == line_no)

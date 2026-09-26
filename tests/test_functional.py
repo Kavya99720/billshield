@@ -1,59 +1,31 @@
 """SPEC §13 functional tests (fake LLM only, offline; NFR-02). All data is SYNTHETIC."""
 from datetime import date
 
-from app.models import Policy, PolicyChunk, RateEntry, RateTable
-from app.rag import chunk_policy, lookup_rate, search_policy
+import pytest
+from sqlalchemy import select
 
-
-def _rate_table(session, scheme: str, amount_paise: int) -> RateEntry:
-    table = RateTable(
-        scheme=scheme,
-        name=f"SYNTHETIC {scheme} rates",
-        version="2026.1",
-        effective_from=date(2026, 1, 1),
-        effective_to=date(2026, 12, 31),
-        source_file=f"synthetic_{scheme.lower()}.csv",
-    )
-    session.add(table)
-    session.flush()
-    entry = RateEntry(
-        rate_table_id=table.id,
-        code="SG039A",
-        name="Laparoscopic cholecystectomy",
-        amount_paise=amount_paise,
-        effective_from=date(2026, 1, 1),
-        effective_to=date(2026, 12, 31),
-    )
-    session.add(entry)
-    session.commit()
-    return entry
-
-
-def _load_policy(session, title: str, text: str) -> Policy:
-    policy = Policy(
-        scheme="PRIVATE",
-        title=title,
-        version="v1",
-        effective_from=date(2026, 1, 1),
-        effective_to=date(2026, 12, 31),
-        source_file=f"{title}.md",
-    )
-    session.add(policy)
-    session.flush()
-    for section, index, chunk_text in chunk_policy(text):
-        session.add(
-            PolicyChunk(policy_id=policy.id, section=section, chunk_index=index, text=chunk_text)
-        )
-    session.commit()
-    return policy
+from app.models import Finding
+from app.rag import lookup_rate, search_policy
+from app.rules import compute_totals, extraction_gate, run_all_rules
+from factories import (
+    ADMISSION,
+    DAY2,
+    entry,
+    line,
+    line_id,
+    make_case,
+    make_policy,
+    make_rate_table,
+    of_type,
+)
 
 
 def test_fr05_rate_lookup_is_exact_code_match(db_session):
-    pmjay = _rate_table(db_session, "PMJAY", 2_250_000)
-    cghs = _rate_table(db_session, "CGHS", 1_800_000)
+    pmjay = make_rate_table(db_session, "PMJAY", [{"code": "SG039A", "amount_paise": 2_250_000}])
+    cghs = make_rate_table(db_session, "CGHS", [{"code": "SG039A", "amount_paise": 1_800_000}])
     on = date(2026, 6, 1)
 
-    assert lookup_rate(db_session, "PMJAY", "SG039A", on).id == pmjay.id
+    assert lookup_rate(db_session, "PMJAY", "SG039A", on).id == entry(pmjay, "SG039A").id
 
     for near_miss in ("SG039", "sg039a", "SG039A ", "SG039B"):
         assert lookup_rate(db_session, "PMJAY", near_miss, on) is None
@@ -61,7 +33,7 @@ def test_fr05_rate_lookup_is_exact_code_match(db_session):
     assert lookup_rate(db_session, "PMJAY", "SG039A", date(2025, 12, 31)) is None
     assert lookup_rate(db_session, "PMJAY", "SG039A", date(2027, 1, 1)) is None
 
-    assert lookup_rate(db_session, "CGHS", "SG039A", on).id == cghs.id
+    assert lookup_rate(db_session, "CGHS", "SG039A", on).id == entry(cghs, "SG039A").id
 
 
 POLICY_A = """# SYNTHETIC Policy A
@@ -84,8 +56,8 @@ Cosmetic procedures, spectacles and hearing aids are excluded.
 
 
 def test_fr06_policy_search_scoped_to_case_doc(db_session):
-    policy_a = _load_policy(db_session, "policy_a", POLICY_A)
-    policy_b = _load_policy(db_session, "policy_b", POLICY_B)
+    policy_a = make_policy(db_session, POLICY_A, title="policy_a")
+    policy_b = make_policy(db_session, POLICY_B, title="policy_b")
     b_chunk_ids = {c.id for c in policy_b.policy_chunks}
     on = date(2026, 6, 1)
 
@@ -99,3 +71,398 @@ def test_fr06_policy_search_scoped_to_case_doc(db_session):
     assert search_policy(db_session, policy_a.id, "PRIVATE", on, "xylophone") == []
     assert search_policy(db_session, policy_a.id, "CGHS", on, "room rent cap") == []
     assert search_policy(db_session, policy_a.id, "PRIVATE", date(2027, 1, 1), "room rent cap") == []
+
+
+def test_fr07_arithmetic_mismatch_triggers_extraction_gate(db_session):
+    policy = make_policy(db_session)
+    lines = [line("X-ray chest", 50_000), line("CBC", 30_000, quantity=2)]
+
+    assert extraction_gate(db_session, make_case(db_session, policy, lines).id).passed
+
+    bad_line = make_case(db_session, policy, [line("X-ray chest", 50_000, amount_paise=60_000)])
+    result = extraction_gate(db_session, bad_line.id)
+    assert not result.passed
+    assert result.reasons == ["line 1: quantity x rate != amount (1 x 50000 != 60000)"]
+
+    at_tolerance = make_case(db_session, policy, lines, bill_total_paise=110_000 + 100)
+    assert extraction_gate(db_session, at_tolerance.id).passed
+
+    over_tolerance = make_case(db_session, policy, lines, bill_total_paise=110_000 + 101)
+    result = extraction_gate(db_session, over_tolerance.id)
+    assert not result.passed
+    assert result.reasons == ["sum of lines 110000 != bill total 110101 (tolerance 100)"]
+
+    with pytest.raises(ValueError):
+        run_all_rules(db_session, over_tolerance.id)
+    assert db_session.scalars(select(Finding)).all() == []
+
+
+def test_fr08_duplicate_same_day_flagged(db_session):
+    policy = make_policy(db_session)
+    case = make_case(
+        db_session,
+        policy,
+        [
+            line("Inj Ceftriaxone 1g", 50_000),
+            line("Inj Ceftriaxone 1g", 50_000),
+            line("inj  ceftriaxone 1G", 50_000),
+            line("Inj Ceftriaxone 1g", 50_000, service_date=DAY2),
+            line("Inj Ceftriaxone 1g", 60_000),
+        ],
+    )
+
+    dups = of_type(run_all_rules(db_session, case.id), "possible_duplicate")
+
+    assert [f.bill_line_id for f in dups] == [line_id(case, 2), line_id(case, 3)]
+    assert [f.amount_paise for f in dups] == [50_000, 50_000]
+    assert all(f.confidence == "needs_review" and not f.excluded_from_total for f in dups)
+    assert all(f.citation_section == "FR-08" for f in dups)
+
+
+PACKAGES = [
+    {"code": "PKG-CHOLE", "amount_paise": 3_000_000, "inclusions": ["ward", "nursing", "consumables"]},
+    {"code": "PKG-HERNIA", "amount_paise": 2_500_000, "inclusions": ["ward"]},
+]
+
+
+def test_fr09_package_match_by_code_only(db_session):
+    table = make_rate_table(db_session, entries=PACKAGES)
+    chole = entry(table, "PKG-CHOLE")
+    policy = make_policy(db_session)
+
+    matched = make_case(
+        db_session,
+        policy,
+        [
+            line("Laparoscopic cholecystectomy", 2_800_000, code="PKG-CHOLE", category="ot"),
+            line("General ward charges", 150_000, quantity=2),
+            line("Nursing charges", 50_000, quantity=2),
+        ],
+    )
+    [pkg] = of_type(run_all_rules(db_session, matched.id), "package_overcharge")
+    assert pkg.amount_paise == 2_800_000 + 300_000 + 100_000 - 3_000_000 == 200_000
+    assert pkg.confidence == "sure"
+    assert pkg.bill_line_id == line_id(matched, 1)
+    assert pkg.rate_entry_id == chole.id
+    assert (pkg.citation_document, pkg.citation_section, pkg.citation_version) == (
+        table.name, "PKG-CHOLE", table.version
+    )
+
+    by_case_code = make_case(
+        db_session,
+        policy,
+        [
+            line("Laparoscopic cholecystectomy", 2_900_000, code="PKG-CHOLE", category="ot"),
+            line("Hernia mesh repair", 100_000, code="PKG-HERNIA"),
+            line("General ward charges", 200_000),
+        ],
+        package_code="PKG-CHOLE",
+    )
+    findings = run_all_rules(db_session, by_case_code.id)
+    assert of_type(findings, "package_match_needs_review") == []
+    [pkg] = of_type(findings, "package_overcharge")
+    assert pkg.amount_paise == 100_000
+    assert pkg.rate_entry_id == chole.id
+
+    two_codes = make_case(
+        db_session,
+        policy,
+        [
+            line("Laparoscopic cholecystectomy", 2_800_000, code="PKG-CHOLE", category="ot"),
+            line("Hernia repair", 2_400_000, code="PKG-HERNIA", category="ot"),
+        ],
+    )
+    findings = run_all_rules(db_session, two_codes.id)
+    assert of_type(findings, "package_overcharge") == []
+    [review] = of_type(findings, "package_match_needs_review")
+    assert review.citation_section == "candidates: PKG-CHOLE, PKG-HERNIA"
+    assert review.bill_line_id == line_id(two_codes, 1)
+    assert review.amount_paise is None
+    assert review.confidence == "needs_review"
+    assert (review.citation_document, review.citation_version) == (table.name, table.version)
+
+    no_code = make_case(
+        db_session,
+        policy,
+        [
+            line("Laparoscopic cholecystectomy", 3_500_000, category="ot"),
+            line("General ward charges", 150_000),
+        ],
+    )
+    findings = run_all_rules(db_session, no_code.id)
+    assert of_type(findings, "package_overcharge") == []
+    assert of_type(findings, "package_inclusion_billed_separately") == []
+    [review] = of_type(findings, "package_match_needs_review")
+    assert review.citation_section == "no package code"
+    assert review.bill_line_id == line_id(no_code, 1)
+    assert review.amount_paise is None
+
+
+def test_fr10_package_inclusion_billed_separately(db_session):
+    table = make_rate_table(db_session, entries=PACKAGES)
+    chole = entry(table, "PKG-CHOLE")
+    case = make_case(
+        db_session,
+        make_policy(db_session),
+        [
+            line("Laparoscopic cholecystectomy", 2_800_000, code="PKG-CHOLE", category="ot"),
+            line("General ward charges", 150_000, quantity=2),
+            line("Nursing charges", 50_000, quantity=2),
+            line("Tab Paracetamol 500mg", 2_000, quantity=10, category="medicine"),
+        ],
+    )
+
+    inclusions = of_type(run_all_rules(db_session, case.id), "package_inclusion_billed_separately")
+
+    assert [f.bill_line_id for f in inclusions] == [line_id(case, 2), line_id(case, 3)]
+    assert [f.amount_paise for f in inclusions] == [300_000, 100_000]
+    for f in inclusions:
+        assert f.confidence == "sure"
+        assert f.excluded_from_total is True
+        assert f.rate_entry_id == chole.id
+        assert f.citation_section == "PKG-CHOLE"
+    assert compute_totals(db_session, case.id).headline_paise == 200_000
+
+
+ROOM_POLICY = """# SYNTHETIC Room Policy
+
+## Room rent
+Room rent cap: room rent is payable up to the eligible daily limit.
+"""
+
+
+def test_fr11_room_rent_cap_breach(db_session):
+    per_day = make_policy(
+        db_session, ROOM_POLICY, title="per_day", limits={"room_rent_cap_per_day_paise": 500_000}
+    )
+    case = make_case(
+        db_session,
+        per_day,
+        [
+            line("Private room", 650_000, quantity=3, category="room"),
+            line("Semi-private room", 400_000, category="room"),
+        ],
+    )
+    [breach] = of_type(run_all_rules(db_session, case.id), "room_rent_cap_breach")
+    assert breach.amount_paise == (650_000 - 500_000) * 3 == 450_000
+    assert breach.bill_line_id == line_id(case, 1)
+    assert breach.confidence == "sure"
+    assert breach.citation_section == "Room rent"
+    assert breach.citation_chunk == (
+        "## Room rent\n\nRoom rent cap: room rent is payable up to the eligible daily limit."
+    )
+
+    percent = make_policy(
+        db_session,
+        title="percent",
+        limits={"room_rent_cap_percent_of_si": 1, "sum_insured_paise": 50_000_000},
+    )
+    case = make_case(db_session, percent, [line("Private room", 700_000, quantity=2, category="room")])
+    [breach] = of_type(run_all_rules(db_session, case.id), "room_rent_cap_breach")
+    assert breach.amount_paise == (700_000 - 500_000) * 2 == 400_000
+    assert breach.citation_section == "policy_limits"
+    assert breach.citation_chunk == "room rent cap: 500000 paise/day"
+
+    under = make_case(db_session, percent, [line("Ward bed", 500_000, quantity=2, category="room")])
+    assert of_type(run_all_rules(db_session, under.id), "room_rent_cap_breach") == []
+
+
+def test_fr12_proportionate_deduction_excluded_from_total(db_session):
+    lines = [
+        line("Private room", 1_000_000, quantity=2, category="room"),
+        line("Surgeon visit", 300_001, category="doctor_fee"),
+        line("Nursing care", 99_999, category="nursing"),
+        line("Tab Pantoprazole", 200_000, category="medicine"),
+        line("Knee implant", 500_000, category="implant"),
+        line("Visit", 100_000),
+    ]
+    policy = make_policy(
+        db_session,
+        limits={"room_rent_cap_per_day_paise": 500_000, "supports_proportionate_deduction": True},
+    )
+    case = make_case(db_session, policy, lines)
+
+    deductions = of_type(run_all_rules(db_session, case.id), "estimated_proportionate_deduction")
+
+    # payable = amount * 500000 // 1000000 (floor); deduction = amount - payable
+    assert [f.bill_line_id for f in deductions] == [line_id(case, 2), line_id(case, 3)]
+    assert [f.amount_paise for f in deductions] == [300_001 - 150_000, 99_999 - 49_999]
+    assert [f.amount_paise for f in deductions] == [150_001, 50_000]
+    for f in deductions:
+        assert f.confidence == "needs_review"
+        assert f.excluded_from_total is True
+        assert f.citation_section == "policy_limits | FR-12 payable = amount*500000//1000000"
+
+    totals = compute_totals(db_session, case.id)
+    assert totals.headline_paise == (1_000_000 - 500_000) * 2 == 1_000_000
+    assert totals.proportionate_deduction_paise == 200_001
+    assert totals.possibly_also_paise == 0
+
+    no_support = make_policy(
+        db_session, title="no_support", limits={"room_rent_cap_per_day_paise": 500_000}
+    )
+    other = make_case(db_session, no_support, lines)
+    assert of_type(run_all_rules(db_session, other.id), "estimated_proportionate_deduction") == []
+
+
+EXCLUSION_POLICY = """# SYNTHETIC Exclusion Policy
+
+## Exclusions
+Cosmetic procedures, hearing aids and spectacles are excluded from cover.
+
+## Room rent
+Room rent is payable up to the cap.
+"""
+
+
+def test_fr13_exclusion_match_possible_non_payable(db_session):
+    policy = make_policy(db_session, EXCLUSION_POLICY, title="SYNTHETIC exclusions")
+    case = make_case(
+        db_session,
+        policy,
+        [
+            line("Spectacles frame", 250_000),
+            line("Room charges extra", 80_000),
+            line("Consultation charges", 60_000),
+        ],
+    )
+
+    findings = run_all_rules(db_session, case.id)
+
+    [npay] = of_type(findings, "possible_non_payable")
+    assert npay.bill_line_id == line_id(case, 1)
+    assert npay.amount_paise == 250_000
+    assert npay.confidence == "needs_review"
+    assert npay.excluded_from_total is False
+    assert (npay.citation_document, npay.citation_section, npay.citation_version) == (
+        "SYNTHETIC exclusions", "Exclusions", "v1"
+    )
+    assert npay.citation_chunk == (
+        "## Exclusions\n\nCosmetic procedures, hearing aids and spectacles are excluded from cover."
+    )
+    assert [f.bill_line_id for f in of_type(findings, "not_checked")] == [
+        line_id(case, 2), line_id(case, 3)
+    ]
+    assert compute_totals(db_session, case.id).possibly_also_paise == 250_000
+
+
+def test_fr14_vague_line_request_itemisation(db_session):
+    case = make_case(
+        db_session,
+        make_policy(db_session, EXCLUSION_POLICY),
+        [
+            line("Misc charges", 12_000),
+            line("Sundries", 3_400),
+            line("Unitemised service charges", 50_000),
+            line("Other consumables", 7_000),
+        ],
+    )
+
+    findings = run_all_rules(db_session, case.id)
+
+    items = of_type(findings, "request_itemisation")
+    assert [f.bill_line_id for f in items] == [line_id(case, n) for n in (1, 2, 3)]
+    assert [f.amount_paise for f in items] == [12_000, 3_400, 50_000]
+    assert all(f.confidence == "needs_review" and f.excluded_from_total for f in items)
+    assert [f.bill_line_id for f in of_type(findings, "not_checked")] == [line_id(case, 4)]
+    assert of_type(findings, "possible_non_payable") == []
+
+    totals = compute_totals(db_session, case.id)
+    assert totals.itemisation_paise == 65_400
+    assert totals.headline_paise == 0
+    assert totals.possibly_also_paise == 0
+
+
+def test_fr15_unmatched_line_not_checked(db_session):
+    make_rate_table(db_session, entries=[{"code": "INV01", "amount_paise": 40_000}])
+    case = make_case(
+        db_session,
+        make_policy(db_session),
+        [
+            line("CBC", 40_000, code="INV01"),
+            line("Physiotherapy session", 80_000, quantity=2),
+            line("Diet consultation", 50_000),
+        ],
+    )
+
+    findings = run_all_rules(db_session, case.id)
+
+    assert all(f.bill_line_id != line_id(case, 1) for f in findings)
+    not_checked = of_type(findings, "not_checked")
+    assert [f.bill_line_id for f in not_checked] == [line_id(case, 2), line_id(case, 3)]
+    assert [f.amount_paise for f in not_checked] == [160_000, 50_000]
+    assert all(f.confidence == "needs_review" and f.excluded_from_total for f in not_checked)
+
+    totals = compute_totals(db_session, case.id)
+    assert (totals.not_checked_count, totals.not_checked_paise) == (2, 210_000)
+    assert (totals.headline_paise, totals.possibly_also_paise) == (0, 0)
+
+
+def test_fr16_overcharge_total_no_double_counting(db_session):
+    make_rate_table(
+        db_session,
+        entries=[
+            {"code": "PKG-CHOLE", "amount_paise": 3_000_000, "inclusions": ["ward", "nursing"]},
+            {"code": "NUR01", "amount_paise": 40_000},
+        ],
+    )
+    policy = make_policy(db_session, limits={"room_rent_cap_per_day_paise": 500_000})
+    case = make_case(
+        db_session,
+        policy,
+        [
+            line("Laparoscopic cholecystectomy", 2_950_000, code="PKG-CHOLE", category="ot"),
+            line("Nursing care", 50_000, quantity=2, code="NUR01"),
+            line("Private room", 600_000, quantity=2, category="room"),
+            line("Inj Pantoprazole 40mg", 20_000),
+            line("Inj Pantoprazole 40mg", 20_000),
+        ],
+    )
+
+    findings = run_all_rules(db_session, case.id)
+
+    [pkg] = of_type(findings, "package_overcharge")
+    assert pkg.amount_paise == 2_950_000 + 100_000 - 3_000_000 == 50_000
+    [rate] = of_type(findings, "rate_above_schedule")
+    assert rate.amount_paise == (50_000 - 40_000) * 2 == 20_000
+    assert rate.bill_line_id == line_id(case, 2)
+    assert rate.excluded_from_total is True
+    [incl] = of_type(findings, "package_inclusion_billed_separately")
+    assert (incl.amount_paise, incl.excluded_from_total) == (100_000, True)
+    [room] = of_type(findings, "room_rent_cap_breach")
+    assert room.amount_paise == 200_000
+    [dup] = of_type(findings, "possible_duplicate")
+    assert dup.amount_paise == 20_000
+
+    totals = compute_totals(db_session, case.id)
+    assert totals.headline_paise == 50_000 + 200_000 == 250_000
+    assert totals.possibly_also_paise == 20_000
+
+
+def test_fr25_rate_above_schedule_amount(db_session):
+    table = make_rate_table(
+        db_session,
+        entries=[{"code": "INV01", "amount_paise": 40_000}, {"code": "INV02", "amount_paise": 30_000}],
+    )
+    case = make_case(
+        db_session,
+        make_policy(db_session),
+        [
+            line("CBC", 45_000, quantity=3, code="INV01"),
+            line("LFT", 30_000, code="INV02"),
+            line("LFT repeat", 25_000, code="INV02", service_date=DAY2),
+        ],
+    )
+
+    [f] = of_type(run_all_rules(db_session, case.id), "rate_above_schedule")
+
+    assert f.amount_paise == (45_000 - 40_000) * 3 == 15_000
+    assert f.bill_line_id == line_id(case, 1)
+    assert f.rate_entry_id == entry(table, "INV01").id
+    assert f.confidence == "sure"
+    assert f.excluded_from_total is False
+    assert (f.citation_document, f.citation_section, f.citation_version, f.citation_chunk) == (
+        table.name, "INV01", table.version, None
+    )
+    assert compute_totals(db_session, case.id).headline_paise == 15_000
+    assert ADMISSION == case.admission_date
