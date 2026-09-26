@@ -69,8 +69,8 @@ All monetary columns are `amount_paise`-style integers with `CHECK (amount_paise
 `case_id` PK, FK→cases, `patient_name`, `uhid`, `phone`, `aadhaar`, `address`, `date_of_birth`. Stored locally only; never returned by any list endpoint or by the MCP server (FR-24). Used only by masking pass 1 (SEC-02) and letter rendering (SEC-09) — the only two code paths permitted to read it.
 
 **`bill_lines`**
-`id` PK, `case_id` FK→cases, `line_no`, `description`, `code` (nullable — procedure/package/item code, used by FR-05, FR-09, FR-25), `quantity` (integer), `rate_paise`, `amount_paise`, `service_date`, `corrected` (bool, default false), `corrected_at`.
-CHECK: `quantity > 0`. Unique: (`case_id`, `line_no`).
+`id` PK, `case_id` FK→cases, `line_no`, `description`, `code` (nullable — procedure/package/item code, used by FR-05, FR-09, FR-25), `quantity` (integer), `rate_paise`, `amount_paise`, `service_date`, `category` (nullable — `room`\|`doctor_fee`\|`nursing`\|`ot`\|`investigation`\|`medicine`\|`implant`\|`consumable`\|`other`; set during extraction from the bill's section header or item code, NULL when unknown; used by FR-12), `corrected` (bool, default false), `corrected_at`.
+CHECK: `quantity > 0`; `category` is NULL or one of the listed values. Unique: (`case_id`, `line_no`).
 
 **`rate_tables`**
 `id` PK, `scheme`, `name`, `version`, `effective_from`, `effective_to`, `source_file`.
@@ -109,24 +109,24 @@ Append-only: no update/delete path exists in the API (FR-28).
 ## 6. Functional requirements
 
 - **FR-01** Upload a bill and a policy/scheme document to create a case (status `uploaded`).
-- **FR-02** Extract structured line items (description, quantity, rate, amount) from the bill: deterministic parsing first, LLM fallback only for messy columns; fallback output must still pass FR-03.
+- **FR-02** Extract structured line items (description, quantity, rate, amount, category) from the bill: deterministic parsing first, LLM fallback only for messy columns; fallback output must still pass FR-03. `category` is set from the bill's section header or item code, and left NULL when it cannot be determined.
 - **FR-03** Extraction gate, run before any matching/findings: sum of line amounts == printed grand total (tolerance ≤100 paise) AND every line's `quantity × rate == amount`. On failure → `extraction_mismatch`, no matching or findings run.
 - **FR-04** Reviewer corrects lines in the UI; every correction stored as an audit event (actor, line, old value, new value); the extraction gate re-runs after each correction.
 - **FR-05** Rate lookup is an exact structured match by package/procedure code against the applicable rate table (PMJAY/CGHS/private) — never fuzzy or embedding-based.
 - **FR-06** Policy clause matching uses BM25 RAG scoped to the policy document attached to the current case (filtered by `doc_id` and `scheme`), using only the version whose `effective_from`/`effective_to` covers the admission date.
-- **FR-07** `check_arithmetic` runs in `rules.py` for every line: `quantity × rate == amount`, and sum of lines == bill total.
+- **FR-07** `check_arithmetic` runs in `rules.py` for every line: `quantity × rate == amount`, and sum of lines == bill total. There is no finding type for an arithmetic mismatch: a mismatch is handled only by the FR-03 extraction gate (case status `extraction_mismatch`, no matching or findings run).
 - **FR-08** Duplicate detection: same description + same rate + same service date appearing more than once → finding `possible_duplicate` (`needs_review` — a same-day repeat can be a legitimate re-administration). Same item on different days is never flagged.
 - **FR-09** Package matching: only by explicit procedure/package code on the bill. Matched → inclusion-list line items summed and compared to the package rate as one finding `package_overcharge` (`sure`). No code, or multiple candidate matches → `package_match_needs_review` (`needs_review`).
 - **FR-10** Line items billed separately despite being inside a matched package's inclusion list → finding `package_inclusion_billed_separately` (`sure`), shown as supporting evidence under the package finding.
 - **FR-11** Room-rent cap breach → finding `room_rent_cap_breach` (`sure`) on the room-rent line, for all policy types.
-- **FR-12** Proportionate deduction (room rent over cap scales down doctor fees, nursing, OT, investigations — never medicines or implants), implemented as one documented formula in `rules.py` for the one synthetic private policy that supports it → finding `estimated_proportionate_deduction` (`needs_review`); formula and source clause cited; **excluded** from the overcharge total (FR-16) as it estimates an insurer deduction, not a hospital overcharge.
+- **FR-12** Proportionate deduction (room rent over cap scales down doctor fees, nursing, OT, investigations — never medicines or implants), implemented as one documented formula in `rules.py` for the one synthetic private policy that supports it. Integer arithmetic only, per line: `payable_paise = (amount_paise * eligible_daily_paise) // actual_daily_paise` (floor division), `deduction_paise = amount_paise - payable_paise`. Applies only to lines whose `bill_lines.category` is `doctor_fee`, `nursing`, `ot` or `investigation`; lines with any other category, or NULL (unknown) category, are excluded from the deduction → finding `estimated_proportionate_deduction` (`needs_review`); formula and source clause cited; **excluded** from the overcharge total (FR-16) as it estimates an insurer deduction, not a hospital overcharge.
 - **FR-13** Unmatched line checked against policy exclusion clauses via `search_policy`; exclusion match → finding `possible_non_payable` (`needs_review`), amount = full line amount from the bill, citing the exact clause.
 - **FR-14** Vague/unitemised lines (misc/sundry/other/unitemised service charges) → finding `request_itemisation` (`needs_review`, informational), excluded from the overcharge total.
 - **FR-15** Every other unmatched line → `not_checked: N items, ₹X` (informational only), excluded from both the overcharge total and the golden-set recall/precision metric.
-- **FR-16** The overcharge total is computed in `rules.py` from non-overlapping findings only — every paise of overcharge is attributed to exactly one finding; no double counting between a package finding and the line-level findings it supersedes.
+- **FR-16** The headline overcharge total is computed in `rules.py` from `sure` findings only, non-overlapping — every paise of overcharge is attributed to exactly one finding; no double counting between a package finding and the line-level findings it supersedes. `needs_review` finding amounts (`possible_duplicate`, `possible_non_payable`, `package_match_needs_review`) are summed separately as the "possibly also" total and never folded into the headline total. `estimated_proportionate_deduction`, `request_itemisation` and `not_checked` are in neither total.
 - **FR-17** *(revised)* A reviewer may approve or reject each finding, and may edit only its `explanation` text. Reviewers can never edit a finding's `amount_paise` — amounts change only via FR-04 line correction (which triggers re-analysis). Subject to the four-eyes rule (§2).
 - **FR-18** A rejection and its reason are stored (`reviews.reason`) and written to `agent_memory` keyed by `scope` (finding type + scheme); the reason is masked by SEC-02 pass 1 and pass 2 before storage, because memory is later sent to the LLM. A subsequent agent run — on this case or any future case sharing that scope — recalls it via `recall_reviewer_feedback` and reflects it in the finding's explanation.
-- **FR-19** The dispute letter is drafted from approved findings only, citing the exact bill line, the rule it breaks, and the source citation. Generation only — the letter is never sent by the system.
+- **FR-19** The dispute letter is drafted from approved findings only, citing the exact bill line, the rule it breaks, and the source citation. The letter total is the sum of `amount_paise` of the approved findings included, computed in `rules.py`. Generation only — the letter is never sent by the system.
 - **FR-20** A review queue lists cases/findings with status `in_review` (or `analysed`/`analysis_partial` awaiting first review).
 - **FR-21** A health endpoint reports service status with no auth required.
 - **FR-22** The MCP server exposes exactly 4 read-only tools: `list_flagged_cases`, `get_findings`, `search_rates`, `get_stats`.
@@ -138,7 +138,7 @@ Append-only: no update/delete path exists in the API (FR-28).
 - **FR-28** An audit event is written for every state change — case, finding, review, letter, and line correction — append-only, with no PHI in `old_value`/`new_value`.
 - **FR-29** Case and finding state transitions are guarded against the machines in §4; an invalid transition returns `409`.
 - **FR-30** Streamlit UI covers: upload, extraction correction, findings list with the summary card ("You may be overcharged ₹X"), approve/reject, letter view, and a "rules-only, no AI explanation" badge on `analysis_partial` cases.
-- **FR-31** The summary card total equals the FR-16 overcharge total; `estimated_proportionate_deduction` and `request_itemisation` amounts are shown separately, never folded into the headline figure.
+- **FR-31** The summary card headline ("You may be overcharged ₹X") equals the FR-16 headline total (`sure` findings only). The FR-16 "possibly also" total is shown as a separate line "Possibly also ₹Y — needs review". `estimated_proportionate_deduction`, `request_itemisation` and `not_checked` amounts are shown separately; none of these is ever folded into the headline figure.
 
 ## 7. AI requirements
 
@@ -287,3 +287,4 @@ Every requirement ID maps to exactly one pytest test that gates it in CI (fake L
 | 2026-09-26 | Aligned with POLICY.md: `letters.content` stored masked, real details substituted only in the `GET /cases/{case_id}/letter` response (SEC-09, test renamed); rejection reasons masked before storage in `agent_memory` (FR-18, test extended to assert masking and recall). |
 | 2026-09-26 | Pre-approved `uvicorn`, `httpx` and `python-dotenv` in NFR-01 (API server, `TestClient`, `.env` loading). |
 | 2026-09-26 | NFR-01 Python version changed from 3.12 to 3.13 to match the installed interpreter and `.venv`; POLICY §7 and CLAUDE.md aligned. |
+| 2026-09-26 | Settled three gaps: FR-16/FR-31 headline total counts `sure` findings only, `needs_review` amounts shown as a separate "Possibly also ₹Y — needs review" line, FR-19 letter total = sum of approved findings; FR-12 integer floor formula and new `bill_lines.category` column (FR-02 extraction, deduction only for `doctor_fee`/`nursing`/`ot`/`investigation`, NULL excluded); FR-07 states arithmetic mismatch has no finding type and is handled only by the FR-03 gate. |
