@@ -16,18 +16,18 @@
     "PreToolUse": [
       {
         "matcher": "Edit|MultiEdit|Write",
-        "hooks": [{ "type": "command", "command": "python .claude/hooks/protect_files.py" }]
+        "hooks": [{ "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/.venv/Scripts/python.exe \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/protect_files.py" }]
       }
     ],
     "PostToolUse": [
       {
         "matcher": "Edit|MultiEdit|Write",
-        "hooks": [{ "type": "command", "command": "python .claude/hooks/run_tests.py" }]
+        "hooks": [{ "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/.venv/Scripts/python.exe \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/run_tests.py" }]
       }
     ],
     "Stop": [
       {
-        "hooks": [{ "type": "command", "command": "python .claude/hooks/stop_if_red.py" }]
+        "hooks": [{ "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/.venv/Scripts/python.exe \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/stop_if_red.py" }]
       }
     ]
   }

@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+sqlalchemy>=2
+pydantic>=2
+python-dotenv
+httpx
+streamlit
+pytest
+mcp
+pypdf

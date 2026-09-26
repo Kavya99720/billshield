@@ -12,7 +12,7 @@ Synthetic data only. A human approves every finding; dispute letters are drafts,
 - Every docstring, test name and commit message cites the requirement ID it implements (e.g. FR-25).
 
 ## Stack
-Python 3.12, FastAPI, SQLAlchemy 2, SQLite (billshield.db), pydantic v2, Streamlit, pytest, mcp, pypdf, uvicorn, httpx, python-dotenv.
+Python 3.13, FastAPI, SQLAlchemy 2, SQLite (billshield.db), pydantic v2, Streamlit, pytest, mcp, pypdf, uvicorn, httpx, python-dotenv.
 No other dependency without asking first.
 
 ## Layout
