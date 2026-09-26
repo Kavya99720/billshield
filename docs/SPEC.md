@@ -176,7 +176,7 @@ A separate, read-only MCP server (FR-22–FR-24) lets an outside AI client (e.g.
 
 ## 11. Non-functional requirements
 
-- **NFR-01** Fixed stack: Python 3.12, FastAPI, SQLAlchemy 2, SQLite, Streamlit, pytest. `mcp` (MCP server, §9) and `pypdf` (text-based PDF extraction, FR-02) are the only new dependencies, and both are pre-approved; any other new dependency needs explicit approval.
+- **NFR-01** Fixed stack: Python 3.12, FastAPI, SQLAlchemy 2, SQLite, Streamlit, pytest. `mcp` (MCP server, §9), `pypdf` (text-based PDF extraction, FR-02), `uvicorn` (ASGI server for the API), `httpx` (required by FastAPI's `TestClient`) and `python-dotenv` (loads `.env` secrets, SEC-08) are the only new dependencies, and all are pre-approved; any other new dependency needs explicit approval.
 - **NFR-02** All tests run offline against a fake LLM — no network calls in CI.
 - **NFR-03** All stored and processed datetimes are UTC.
 - **NFR-04** The fake-LLM end-to-end test (upload → letter) completes in under 10 seconds, measured with `time.perf_counter`.
@@ -285,3 +285,4 @@ Every requirement ID maps to exactly one pytest test that gates it in CI (fake L
 | 2026-09-26 | Initial SPEC.md written from BRIEF.md and DECISIONS.md. |
 | 2026-09-26 | Fixed data-model gaps: added `bill_lines.code`, `case_identity` table, `cases.bill_total_paise`/`package_code`, `policy_limits` table; changed `possible_duplicate` confidence to `needs_review`; reworked `agent_memory` to recall by `scope` instead of `case_id`; added `X-Actor-Id` header requirement (SEC-01); pre-approved `pypdf` and corrected the NFR-05 CI test path. |
 | 2026-09-26 | Aligned with POLICY.md: `letters.content` stored masked, real details substituted only in the `GET /cases/{case_id}/letter` response (SEC-09, test renamed); rejection reasons masked before storage in `agent_memory` (FR-18, test extended to assert masking and recall). |
+| 2026-09-26 | Pre-approved `uvicorn`, `httpx` and `python-dotenv` in NFR-01 (API server, `TestClient`, `.env` loading). |
