@@ -2,7 +2,18 @@
 import pytest
 from pydantic import BaseModel
 
-from app.llm import AI_INVALID_OUTPUT, AI_UNAVAILABLE, FakeProvider, LLMError, call_llm
+from app.agent import MAX_STEPS, TOOL_RECALL, TOOL_SUBMIT, AgentError, run_agent
+from app.llm import (
+    AI_INVALID_OUTPUT,
+    AI_UNAVAILABLE,
+    PHI_GUARD_BLOCKED,
+    FakeProvider,
+    LLMError,
+    call_llm,
+)
+from app.models import CaseIdentity, Finding
+from app.rules import run_all_rules
+from factories import line, make_case, make_policy, make_rate_table, queue_steps
 
 
 class _Out(BaseModel):
@@ -83,3 +94,108 @@ def test_ai03_llm_output_schema_enforced():
     result = call_llm("sys", {"bill_data": "x"}, None, _Out, provider=fake)
     assert result == _Out(summary="ok")
     assert len(fake.calls) == 2
+
+
+def test_llm_context_part_is_untagged_but_guarded():
+    """call_llm accepts an optional untagged context part (a ReAct transcript or a tool
+    result that isn't bill/policy text); it is still covered by the outbound PHI guard.
+    (AI-01, SEC-03, SEC-04)"""
+    fake = FakeProvider()
+    fake.queue('{"summary": "ok"}')
+    call_llm(
+        system="Narrate findings.",
+        user_parts={},
+        identity=None,
+        schema_model=_Out,
+        provider=fake,
+        context="previous tool result: rate schedule was 1000 paise",
+    )
+    user = fake.calls[0]["user"]
+    assert "previous tool result" in user
+    assert "<bill_data>" not in user
+
+    identity = CaseIdentity(case_id=1, patient_name="Ram Mehta")
+    fake2 = FakeProvider()
+    fake2.queue('{"summary": "would have succeeded"}')
+    with pytest.raises(LLMError) as exc:
+        call_llm(
+            system="Narrate findings.",
+            user_parts={},
+            identity=identity,
+            schema_model=_Out,
+            provider=fake2,
+            context=f"Patient {identity.patient_name}",
+        )
+    assert exc.value.error_code == PHI_GUARD_BLOCKED
+    assert fake2.calls == []
+
+
+def _agent_case(db_session) -> tuple:
+    """One case with a single sure rate_above_schedule finding, for the agent tests below."""
+    make_rate_table(db_session, scheme="PRIVATE", entries=[{"code": "PROC1", "amount_paise": 100_000}])
+    policy = make_policy(db_session, scheme="PRIVATE")
+    case = make_case(db_session, policy, [line("Consultation", rate_paise=150_000, code="PROC1")])
+    findings = run_all_rules(db_session, case.id)
+    db_session.commit()
+    return case, findings
+
+
+def _recall_step() -> dict:
+    return {"thought": "recall first", "tool": TOOL_RECALL, "input": {}}
+
+
+def test_ai04_confidence_set_only_by_code(db_session):
+    """Confidence labels are set only by code, never by the agent/LLM. A submit that tries
+    to smuggle a confidence value is rejected, and every finding's confidence after a run
+    still matches what rules.py computed. (AI-04)"""
+    case, findings = _agent_case(db_session)
+    before = {f.id: f.confidence for f in findings}
+    finding_id = next(iter(before))
+
+    bad_submit = {
+        "thought": "t",
+        "tool": TOOL_SUBMIT,
+        "input": {"findings": [{"finding_id": finding_id, "explanation": "x", "confidence": "sure"}]},
+    }
+    fake = FakeProvider()
+    queue_steps(fake, _recall_step(), *([bad_submit] * (MAX_STEPS - 1)))
+
+    with pytest.raises(AgentError) as exc:
+        run_agent(db_session, case.id, provider=fake)
+    assert exc.value.error_code == "max_steps"
+
+    db_session.rollback()
+    after = {f.id: f.confidence for f in db_session.query(Finding).filter(Finding.id.in_(list(before))).all()}
+    assert after == before
+
+
+def test_ai05_llm_never_writes_amount(db_session):
+    """The LLM never writes, computes or invents an amount_paise. A submit carrying an
+    amount, or referencing an unknown finding_id (i.e. inventing a new finding), is
+    rejected, and every finding's amount after a run is unchanged. (AI-05, FR-27)"""
+    case, findings = _agent_case(db_session)
+    before = {f.id: f.amount_paise for f in findings}
+    finding_id = next(iter(before))
+
+    amount_submit = {
+        "thought": "t",
+        "tool": TOOL_SUBMIT,
+        "input": {"findings": [{"finding_id": finding_id, "explanation": "x", "amount_paise": 1}]},
+    }
+    unknown_submit = {
+        "thought": "t",
+        "tool": TOOL_SUBMIT,
+        "input": {"findings": [{"finding_id": 999_999, "explanation": "x"}]},
+    }
+    steps = [_recall_step(), amount_submit, unknown_submit, amount_submit, unknown_submit]
+    steps += [amount_submit] * (MAX_STEPS - len(steps))
+    fake = FakeProvider()
+    queue_steps(fake, *steps)
+
+    with pytest.raises(AgentError) as exc:
+        run_agent(db_session, case.id, provider=fake)
+    assert exc.value.error_code == "max_steps"
+
+    db_session.rollback()
+    after = {f.id: f.amount_paise for f in db_session.query(Finding).filter(Finding.id.in_(list(before))).all()}
+    assert after == before

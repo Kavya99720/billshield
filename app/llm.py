@@ -130,7 +130,7 @@ def _default_provider() -> Provider:
 def _build_tagged_user(user_parts: dict[str, str]) -> str:
     """Wrap bill/policy text in data tags. (SEC-04)"""
     unknown = set(user_parts) - set(_TAGS)
-    if unknown or not user_parts:
+    if unknown:
         raise ValueError(f"user_parts keys must be among {_TAGS}")
     return "\n\n".join(f"<{tag}>\n{user_parts[tag]}\n</{tag}>" for tag in _TAGS if tag in user_parts)
 
@@ -151,14 +151,22 @@ def call_llm(
     identity: object | None,
     schema_model: type[SchemaT],
     provider: Provider | None = None,
+    context: str | None = None,
 ) -> SchemaT:
     """Guarded, tagged, retried, schema-validated LLM call. (AI-01, AI-02, AI-03, SEC-03, SEC-04, SEC-07)
 
     identity is the case's identity row (or None), passed only to masking.scan.
+    context is an optional untagged part appended after the tagged parts (e.g. a
+    ReAct transcript or a tool result that is not itself bill/policy text); it is
+    still covered by the outbound PHI guard below. Either user_parts or context
+    must be given.
     Raises LLMError with phi_guard_blocked, ai_unavailable or ai_invalid_output.
     """
+    if not user_parts and not context:
+        raise ValueError("call_llm needs user_parts or context")
     provider = provider or _default_provider()
-    user = _build_tagged_user(user_parts)
+    tagged = _build_tagged_user(user_parts)
+    user = f"{tagged}\n\n{context}" if context else tagged
     full_system = f"{system}\n\n{DATA_ONLY_RULE}"
     case_id = getattr(identity, "case_id", None)
 
