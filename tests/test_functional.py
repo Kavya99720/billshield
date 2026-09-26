@@ -8,10 +8,11 @@ import pytest
 from sqlalchemy import select
 
 from app.extract import ExtractionError, categorise, extract_json, extract_pdf, rupees_to_paise
+from app.letters import DRAFT_FOOTER, NoApprovedFindings, format_rupees, render_letter
 from app.llm import FakeProvider
 from app.models import Finding
 from app.rag import lookup_rate, search_policy
-from app.rules import check_arithmetic, compute_totals, extraction_gate, run_all_rules
+from app.rules import check_arithmetic, compute_totals, extraction_gate, letter_total, run_all_rules
 from factories import (
     ADMISSION,
     DAY2,
@@ -513,6 +514,96 @@ def test_fr25_rate_above_schedule_amount(db_session):
     )
     assert compute_totals(db_session, case.id).headline_paise == 15_000
     assert ADMISSION == case.admission_date
+
+
+def test_fr19_letter_uses_approved_findings_only(db_session):
+    """The letter is drafted from approved findings of the current run only: rejected and
+    still-proposed findings are excluded, approved informational findings are listed but
+    never totalled, and the letter total equals rules.letter_total. (FR-19)"""
+    make_rate_table(
+        db_session,
+        entries=[{"code": "INV01", "amount_paise": 40_000}, {"code": "INV02", "amount_paise": 60_000}],
+    )
+    policy = make_policy(db_session, EXCLUSION_POLICY, title="SYNTHETIC exclusions")
+    case = make_case(
+        db_session,
+        policy,
+        [
+            line("CBC", 50_000, code="INV01"),  # 1: rate_above_schedule, approved -> counted
+            line("XRAY", 90_000, code="INV02"),  # 2: rate_above_schedule, left proposed
+            line("Inj Pantoprazole 40mg", 20_000),  # 3: duplicate original
+            line("Inj Pantoprazole 40mg", 20_000),  # 4: possible_duplicate, approved -> counted
+            line("Spectacles frame", 250_000),  # 5: possible_non_payable, rejected
+            line("Misc charges", 5_000),  # 6: request_itemisation, approved -> informational
+            line("Diet consultation", 30_000),  # 7: not_checked, approved -> informational
+        ],
+    )
+
+    findings = run_all_rules(db_session, case.id)
+
+    rate_findings = of_type(findings, "rate_above_schedule")
+    rate_counted = next(f for f in rate_findings if f.bill_line_id == line_id(case, 1))
+    rate_proposed = next(f for f in rate_findings if f.bill_line_id == line_id(case, 2))
+    [dup] = of_type(findings, "possible_duplicate")
+    [npay] = of_type(findings, "possible_non_payable")
+    [itemisation] = of_type(findings, "request_itemisation")
+    not_checked = next(
+        f for f in of_type(findings, "not_checked") if f.bill_line_id == line_id(case, 7)
+    )
+
+    rate_counted.status, rate_counted.explanation = "approved", "EXPL-RATE-COUNTED"
+    rate_proposed.explanation = "EXPL-RATE-PROPOSED"  # left "proposed"
+    dup.status, dup.explanation = "approved", "EXPL-DUP-COUNTED"
+    npay.status, npay.explanation = "rejected", "EXPL-NPAY-REJECTED"
+    itemisation.status, itemisation.explanation = "approved", "EXPL-ITEMISATION-INFO"
+    not_checked.status, not_checked.explanation = "approved", "EXPL-NOTCHECKED-INFO"
+
+    # An approved finding on a stale analysis_run must never appear in the letter.
+    stale = Finding(
+        case_id=case.id,
+        analysis_run=case.analysis_run - 1,
+        bill_line_id=line_id(case, 1),
+        type="possible_non_payable",
+        confidence="needs_review",
+        amount_paise=1_234,
+        citation_document="BillShield rules",
+        citation_section="FR-13",
+        citation_version="2026-09-26",
+        explanation="EXPL-STALE-RUN",
+        status="approved",
+    )
+    db_session.add(stale)
+    db_session.flush()
+
+    text = render_letter(db_session, case.id)
+
+    assert "EXPL-RATE-COUNTED" in text
+    assert "EXPL-DUP-COUNTED" in text
+    assert "EXPL-RATE-PROPOSED" not in text
+    assert "EXPL-NPAY-REJECTED" not in text
+    assert "EXPL-STALE-RUN" not in text
+
+    info_heading = "For your information (not added to the total)"
+    assert info_heading in text
+    disputed_text, info_text = text.split(info_heading, 1)
+    assert "EXPL-ITEMISATION-INFO" not in disputed_text and "EXPL-ITEMISATION-INFO" in info_text
+    assert "EXPL-NOTCHECKED-INFO" not in disputed_text and "EXPL-NOTCHECKED-INFO" in info_text
+
+    assert format_rupees(rate_counted.amount_paise) in disputed_text
+    assert format_rupees(dup.amount_paise) in disputed_text
+    assert rate_counted.citation_section in disputed_text
+
+    total = rate_counted.amount_paise + dup.amount_paise
+    assert letter_total(db_session, case.id) == total
+    assert f"Total disputed: {format_rupees(total)}" in text
+
+    assert text.rstrip().endswith(DRAFT_FOOTER)
+
+    # No approved findings at all -> NoApprovedFindings.
+    empty_case = make_case(db_session, policy, [line("CBC", 50_000, code="INV01")])
+    run_all_rules(db_session, empty_case.id)
+    with pytest.raises(NoApprovedFindings):
+        render_letter(db_session, empty_case.id)
 
 
 def test_fr02_extracts_structured_lines():

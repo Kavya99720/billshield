@@ -259,7 +259,7 @@ flowchart LR
 | Shown separately | `estimated_proportionate_deduction`, `request_itemisation`, `not_checked` (UI: `N items, ₹X`), `suspicious_instruction_in_document` | In neither total | FR-12, FR-14, FR-15, FR-31, SEC-06 |
 | Letter | Approved findings of headline / possibly-also types | Non-null, `excluded_from_total = false`; approved informational findings are listed, never summed | FR-19 |
 
-The summary card headline must equal the headline total (FR-31); rupee formatting happens only in the UI.
+The summary card headline must equal the headline total (FR-31); rupee formatting is display only — in the UI and in the letter text (`letters.format_rupees`) — amounts are still computed only in `rules.py`.
 
 ## 6. Open items (resolved)
 

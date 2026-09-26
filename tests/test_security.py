@@ -1,19 +1,23 @@
 """Security tests (SPEC §10). Synthetic values only (POLICY §1)."""
+import ast
 import re
 from datetime import date
 from pathlib import Path
+from typing import Optional
 
 import pytest
 from pydantic import BaseModel
 
 from app.agent import MAX_STEPS, TOOL_INPUTS, TOOL_SUBMIT, AgentError, run_agent
+from app.letters import render_for_view, render_letter
 from app.llm import DATA_ONLY_RULE, PHI_GUARD_BLOCKED, FakeProvider, LLMError, call_llm
 from app.masking import dates_to_day_offsets, load_identity, mask_text, scan
-from app.models import Case, CaseIdentity, Finding
+from app.models import Case, CaseIdentity, Finding, Letter
 from app.rules import INJECTION_PATTERNS, run_all_rules
 from factories import line, line_id, make_case, make_policy, make_rate_table, of_type, queue_steps
 
-SPEC = Path(__file__).resolve().parent.parent / "docs" / "SPEC.md"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SPEC = REPO_ROOT / "docs" / "SPEC.md"
 
 
 def _identity(**overrides) -> CaseIdentity:
@@ -257,3 +261,138 @@ def test_sec05_agent_tools_cannot_finalize(db_session):
     assert refreshed.status == "proposed"
     assert refreshed.explanation is None
     assert db_session.get(Case, case.id).status == "uploaded"
+
+
+def test_sec09_letter_stored_masked_filled_on_view(db_session):
+    """letters.content is stored with tokens only; real details from case_identity are
+    substituted only in the view response, never persisted, never sent to the LLM. (SEC-09)"""
+    make_rate_table(db_session, entries=[{"code": "INV01", "amount_paise": 40_000}])
+    policy = make_policy(db_session)
+    case = make_case(db_session, policy, [line("CBC", 50_000, code="INV01")])
+    identity = _identity(case_id=case.id, patient_name="Ram Mehta", uhid="MH0123456789")
+    db_session.add(identity)
+
+    [finding] = run_all_rules(db_session, case.id)
+    finding.status = "approved"
+    finding.explanation = "Patient Ram Mehta (UHID MH0123456789) was billed above the schedule."
+    db_session.flush()
+
+    stored = render_letter(db_session, case.id)
+    assert "[PATIENT]" in stored and "[UHID]" in stored
+    assert "Ram" not in stored and "Mehta" not in stored and "MH0123456789" not in stored
+
+    letter = Letter(case_id=case.id, finding_ids="[]", content=stored)
+    db_session.add(letter)
+    db_session.commit()
+
+    viewed = render_for_view(db_session, letter)
+    assert "Ram Mehta" in viewed and "MH0123456789" in viewed
+
+    db_session.refresh(letter)
+    assert letter.content == stored  # substitution never persisted
+
+    # letters.py never sends anything to the LLM (SEC-09).
+    tree = ast.parse((REPO_ROOT / "app" / "letters.py").read_text(encoding="utf-8"))
+    imported_modules = {
+        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+    } | {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    assert "app.llm" not in imported_modules
+    assert "app.agent" not in imported_modules
+
+
+class _CaseIdentityReferenceFinder(ast.NodeVisitor):
+    """Collects references to CaseIdentity/case_identity in a module's source, skipping
+    type annotations and docstrings (SEC-11 scanner)."""
+
+    def __init__(self, module: str):
+        self.module = module
+        self._func_stack: list[str] = []
+        self.module_level_imports: list[str] = []
+        self.function_readers: set[tuple[str, str]] = set()
+        self.attr_accesses: list[tuple[str, Optional[str]]] = []
+
+    def _enter_function(self, node):
+        self._func_stack.append(node.name)
+        for stmt in node.body:
+            self.visit(stmt)
+        self._func_stack.pop()
+
+    def visit_FunctionDef(self, node):
+        self._enter_function(node)
+
+    def visit_AsyncFunctionDef(self, node):
+        self._enter_function(node)
+
+    def visit_AnnAssign(self, node):
+        # Skip the annotation itself; a type hint is not a read.
+        if node.value is not None:
+            self.visit(node.value)
+
+    def visit_ImportFrom(self, node):
+        for alias in node.names:
+            if alias.name == "CaseIdentity":
+                if self._func_stack:
+                    self.function_readers.add((self.module, self._func_stack[-1]))
+                else:
+                    self.module_level_imports.append(self.module)
+
+    def visit_Name(self, node):
+        if node.id == "CaseIdentity" and self._func_stack:
+            self.function_readers.add((self.module, self._func_stack[-1]))
+
+    def visit_Attribute(self, node):
+        if node.attr == "case_identity":
+            self.attr_accesses.append((self.module, self._func_stack[-1] if self._func_stack else None))
+        self.generic_visit(node)
+
+
+def _scan_case_identity(source: str, module: str) -> _CaseIdentityReferenceFinder:
+    finder = _CaseIdentityReferenceFinder(module)
+    finder.visit(ast.parse(source))
+    return finder
+
+
+def test_sec11_case_identity_readers_only():
+    """Only masking.load_identity and letters.render_for_view read case_identity; no other
+    module in app/ (or mcp_server.py, scripts/, evals/, ui/) references the table or model,
+    and no code path accesses a `.case_identity` attribute. (SEC-11)"""
+    # Self-check: a function-level use is flagged, an annotation-only use is not.
+    flagged = _scan_case_identity(
+        "from app.models import CaseIdentity\n"
+        "def f():\n"
+        "    return db.get(CaseIdentity, 1)\n",
+        "selfcheck_flagged",
+    )
+    assert ("selfcheck_flagged", "f") in flagged.function_readers
+
+    not_flagged = _scan_case_identity(
+        "from app.models import CaseIdentity\n"
+        "from typing import Optional\n"
+        "def g(x: Optional[CaseIdentity]) -> None:\n"
+        "    pass\n",
+        "selfcheck_not_flagged",
+    )
+    assert not_flagged.function_readers == set()
+
+    candidates = sorted((REPO_ROOT / "app").glob("*.py")) + [REPO_ROOT / "mcp_server.py"]
+    for extra_dir in ("scripts", "evals", "ui"):
+        candidates += sorted((REPO_ROOT / extra_dir).glob("*.py"))
+
+    function_readers: set[tuple[str, str]] = set()
+    module_level_imports: list[str] = []
+    attr_accesses: list[tuple[str, Optional[str]]] = []
+    for path in candidates:
+        if not path.exists() or path.name == "models.py":
+            continue
+        module = path.relative_to(REPO_ROOT).with_suffix("").as_posix().replace("/", ".")
+        finder = _scan_case_identity(path.read_text(encoding="utf-8"), module)
+        function_readers |= finder.function_readers
+        module_level_imports += finder.module_level_imports
+        attr_accesses += finder.attr_accesses
+
+    assert function_readers == {
+        ("app.masking", "load_identity"),
+        ("app.letters", "render_for_view"),
+    }
+    assert set(module_level_imports) <= {"app.masking", "app.letters"}
+    assert attr_accesses == []

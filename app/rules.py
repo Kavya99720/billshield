@@ -509,7 +509,9 @@ def run_all_rules(db: Session, case_id: int) -> list[Finding]:
     return findings
 
 
-def _current_findings(db: Session, case_id: int) -> list[Finding]:
+def current_findings(db: Session, case_id: int) -> list[Finding]:
+    """Every finding of the case's current analysis_run only (§5). Used by totals, the
+    letter, the review queue and the agent's context — never a stale run."""
     case = db.get(Case, case_id)
     stmt = select(Finding).where(
         Finding.case_id == case_id, Finding.analysis_run == case.analysis_run
@@ -521,10 +523,22 @@ def _amount_sum(findings: Iterable[Finding]) -> int:
     return sum(f.amount_paise for f in findings if f.amount_paise is not None)
 
 
+def counts_toward_letter_total(f: Finding) -> bool:
+    """Approved, not excluded, non-null amount, and a headline or "possibly also" type
+    (FR-19) — the single predicate the letter total and the letter's disputed-items
+    section both use, so they can never drift apart."""
+    return (
+        f.status == "approved"
+        and not f.excluded_from_total
+        and f.amount_paise is not None
+        and f.type in HEADLINE_TYPES | POSSIBLY_ALSO_TYPES
+    )
+
+
 def compute_totals(db: Session, case_id: int) -> Totals:
     """Headline (`sure`, not excluded), "possibly also" and separately shown amounts, over the
     current analysis_run only; never folded together. (FR-16, FR-31)"""
-    findings = _current_findings(db, case_id)
+    findings = current_findings(db, case_id)
     counted = [f for f in findings if not f.excluded_from_total]
 
     def of_type(type_: str) -> list[Finding]:
@@ -545,9 +559,4 @@ def compute_totals(db: Session, case_id: int) -> Totals:
 def letter_total(db: Session, case_id: int) -> int:
     """Sum of approved headline or "possibly also" findings with a non-null amount and
     `excluded_from_total = false`, current analysis_run only. (FR-19)"""
-    return _amount_sum(
-        f for f in _current_findings(db, case_id)
-        if f.status == "approved"
-        and not f.excluded_from_total
-        and f.type in HEADLINE_TYPES | POSSIBLY_ALSO_TYPES
-    )
+    return _amount_sum(f for f in current_findings(db, case_id) if counts_toward_letter_total(f))
