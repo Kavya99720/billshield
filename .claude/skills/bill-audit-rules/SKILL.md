@@ -18,7 +18,7 @@ SPEC §5–6 is the source of truth. If this file and SPEC disagree, SPEC wins �
 | `possible_duplicate` | Same description + same rate + same service date more than once. Different days never flagged | `needs_review` | "Possibly also" | FR-08 |
 | `possible_non_payable` | Unmatched line matches a policy exclusion clause via `search_policy`. Amount = full bill line amount | `needs_review` | "Possibly also" | FR-13 |
 | `request_itemisation` | Vague line (misc/sundry/other/unitemised service charges). Informational | `needs_review` | **Neither** — shown separately | FR-14, FR-31 |
-| `not_checked` | Every other unmatched line: `N items, ₹X`. Informational | set by code | **Neither** — also excluded from golden-set metric | FR-15 |
+| `not_checked` | Every other unmatched line → one finding per line, `amount_paise` = that line's amount; the UI aggregates them as `N items, ₹X`. Informational | set by code | **Neither** — also excluded from golden-set metric | FR-15 |
 | `suspicious_instruction_in_document` | Deterministic detector finds injection phrases (e.g. "ignore previous instructions") | set by code | **Neither** — no amount | SEC-06 |
 
 Arithmetic (FR-07, `check_arithmetic`): `quantity × rate == amount` per line and sum of lines == bill total. There is no finding type for an arithmetic mismatch (FR-07): it is handled only by the FR-03 extraction gate (`extraction_mismatch`, no matching or findings run). Never create a finding for it.
@@ -29,16 +29,16 @@ Confidence is set **only by code** (AI-04). The LLM never emits or raises it.
 
 - All amounts are integer paise (`int`), never floats or rupees (POLICY §2).
 - All amounts are computed in `app/rules.py` only. The LLM never writes, computes or edits an amount (AI-05). Reviewers never edit amounts (FR-17).
-- Only `request_itemisation`, `not_checked` and `suspicious_instruction_in_document` may have `amount_paise = NULL` (SPEC §5).
+- Only `request_itemisation`, `suspicious_instruction_in_document`, and `package_match_needs_review` when no candidate package rate is available (FR-09), may have `amount_paise = NULL` (SPEC §5). `not_checked` always carries the line amount (FR-15).
 
 ## Totals and no double counting (FR-16, FR-19, FR-31)
 
-All totals are computed in `rules.py`.
+All totals are computed in `rules.py`, over findings of the case's current `analysis_run` only (SPEC §5). `superseded` findings (from an earlier run, FR-04) are ignored everywhere: totals, review queue, letters, MCP.
 
 - **Headline total** ("You may be overcharged ₹X"): `sure` findings only, non-overlapping. Every paise is attributed to exactly one finding.
 - **"Possibly also" total** ("Possibly also ₹Y — needs review"): sum of `possible_duplicate`, `possible_non_payable` and `package_match_needs_review` amounts. Shown as a separate line, never folded into the headline.
 - **Neither total:** `estimated_proportionate_deduction`, `request_itemisation`, `not_checked` — shown separately.
-- **Letter total** (FR-19): sum of `amount_paise` of the approved findings in the letter.
+- **Letter total** (FR-19): sum of `amount_paise` of approved findings whose type counts toward the headline or "possibly also" total, with a non-null amount and `excluded_from_total = false`. Approved `estimated_proportionate_deduction`, `request_itemisation`, `not_checked` and `suspicious_instruction_in_document` findings are listed in the letter as information only, never added to the total.
 
 When a `package_overcharge` exists, the line-level findings it supersedes (its `package_inclusion_billed_separately` lines, and any `rate_above_schedule` on those same lines) are not added again. The summary card headline must equal the headline total (FR-31).
 

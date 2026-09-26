@@ -6,7 +6,7 @@ These rules are binding on all code, tests, data, prompts and commits. Each rule
 - Only synthetic data is used, in development, tests, evals and demos. Every data file carries a SYNTHETIC header. Real patient data must never enter the repo, the database or a prompt.
 - PHI means the fields of `case_identity`: patient name (and its parts), UHID, phone, Aadhaar, address, date of birth — plus exact dates tied to the patient.
 - Structured PHI lives in the `case_identity` table only. Uploaded free text (`bill_lines.description`, policy text) is treated as possibly containing PHI and is never sent anywhere unmasked.
-- Only two code paths may read `case_identity`: masking pass 1 (SEC-02) and letter rendering (SEC-09). No endpoint, list view, agent tool or MCP tool may return it (FR-24).
+- Only two code paths may read `case_identity`: masking pass 1 (SEC-02) and letter rendering (SEC-09) — enforced by SEC-11. No endpoint, list view, agent tool or MCP tool may return it (FR-24).
 - Rejection reasons are masked with masking pass 1 and pass 2 before being stored in `agent_memory`, because memory is later sent to the LLM (FR-18, SEC-02).
 
 ## 2. Money policy

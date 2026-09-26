@@ -42,19 +42,28 @@ uploaded --[extraction gate fails]--> extraction_mismatch
 uploaded --[extraction gate passes]--> extracted
 extraction_mismatch --[reviewer correction + gate re-run, fails]--> extraction_mismatch
 extraction_mismatch --[reviewer correction + gate re-run, passes]--> extracted
-extracted --[rules.py + agent run, agent succeeds]--> analysed
-extracted --[rules.py + agent run, agent fails]--> analysis_partial
-analysed | analysis_partial --[reviewer opens case]--> in_review
-in_review --[all findings resolved]--> approved
+extracted --[POST /analyse: rules.py + agent run, agent succeeds]--> analysed
+extracted --[POST /analyse: rules.py + agent run, agent fails]--> analysis_partial
+analysis_partial --[POST /analyse retry: agent only re-runs, agent succeeds]--> analysed
+analysis_partial --[POST /analyse retry: agent only re-runs, agent fails]--> analysis_partial
+analysed | analysis_partial --[first POST /findings/{id}/review on the case]--> in_review
+extracted | analysed | analysis_partial | in_review --[line correction, no approved finding in current run]--> uploaded
+in_review --[no proposed findings remain, at least one approved]--> approved
+in_review --[no proposed findings remain, all rejected]--> closed_no_findings
 approved --[letter generated]--> letter_ready
 ```
+
+A line correction that moves a case to `uploaded` re-runs the extraction gate in the same request, so the case immediately continues to `extracted` or `extraction_mismatch` (FR-04). On retry from `analysis_partial`, existing rules findings are kept and not recomputed (AI-06). No `GET` request changes state. `letter_ready` and `closed_no_findings` are terminal.
 
 **Finding state machine:**
 
 ```
 proposed --[reviewer approves]--> approved
 proposed --[reviewer rejects]--> rejected
+proposed --[line correction starts a new analysis run]--> superseded
 ```
+
+`superseded` findings are never deleted; they keep their `analysis_run` and each transition is audited (FR-28). Approved and rejected findings are never superseded (a correction is refused while any finding in the current run is approved, FR-04).
 
 Any transition not shown above is invalid and rejected with `409` (FR-29).
 
@@ -63,10 +72,10 @@ Any transition not shown above is invalid and rejected with `409` (FR-29).
 All monetary columns are `amount_paise`-style integers with `CHECK (amount_paise >= 0)` and `CHECK (typeof(amount_paise) = 'integer')`. There is no `users` table in PoC scope — actors are identified by the `X-Actor-Id` request header (§SEC-01), sufficient to enforce the four-eyes rule (§2) without storing PHI about staff.
 
 **`cases`**
-`id` PK, `patient_ref` (opaque reference, never a real name), `scheme` (`PMJAY`\|`CGHS`\|`PRIVATE`), `policy_id` FK→policies, `package_code` (nullable — case-level package code when the whole admission is billed under one package, used by FR-09), `admission_date`, `discharge_date`, `bill_total_paise` (printed grand total from the bill, used by the extraction gate, FR-03), `status` (case state machine, §4), `uploaded_by` (actor_id), `created_at`, `updated_at`.
+`id` PK, `patient_ref` (opaque reference, never a real name), `scheme` (`PMJAY`\|`CGHS`\|`PRIVATE`), `policy_id` FK→policies, `package_code` (nullable — case-level package code when the whole admission is billed under one package, used by FR-09), `admission_date`, `discharge_date`, `bill_total_paise` (printed grand total from the bill, used by the extraction gate, FR-03), `analysis_run` (integer, default 1; incremented by each FR-04 line correction), `status` (case state machine, §4), `uploaded_by` (actor_id), `created_at`, `updated_at`.
 
 **`case_identity`**
-`case_id` PK, FK→cases, `patient_name`, `uhid`, `phone`, `aadhaar`, `address`, `date_of_birth`. Stored locally only; never returned by any list endpoint or by the MCP server (FR-24). Used only by masking pass 1 (SEC-02) and letter rendering (SEC-09) — the only two code paths permitted to read it.
+`case_id` PK, FK→cases, `patient_name`, `uhid`, `phone`, `aadhaar`, `address`, `date_of_birth`. Stored locally only; never returned by any list endpoint or by the MCP server (FR-24). Used only by masking pass 1 (SEC-02) and letter rendering (SEC-09) — the only two code paths permitted to read it (SEC-11).
 
 **`bill_lines`**
 `id` PK, `case_id` FK→cases, `line_no`, `description`, `code` (nullable — procedure/package/item code, used by FR-05, FR-09, FR-25), `quantity` (integer), `rate_paise`, `amount_paise`, `service_date`, `category` (nullable — `room`\|`doctor_fee`\|`nursing`\|`ot`\|`investigation`\|`medicine`\|`implant`\|`consumable`\|`other`; set during extraction from the bill's section header or item code, NULL when unknown; used by FR-12), `corrected` (bool, default false), `corrected_at`.
@@ -90,8 +99,9 @@ Unique: (`policy_id`, `chunk_index`).
 `policy_id` PK, FK→policies, `sum_insured_paise`, `room_rent_cap_per_day_paise` (nullable), `room_rent_cap_percent_of_si` (nullable — exactly one of the two cap forms is set per policy), `copay_percent`, `sublimits` (JSON `{procedure_code: amount_paise}`), `supports_proportionate_deduction` (bool). Used by FR-11 (room-rent cap) and FR-12 (proportionate deduction).
 
 **`findings`**
-`id` PK, `case_id` FK→cases, `bill_line_id` FK→bill_lines (nullable), `rate_entry_id` FK→rate_entries (nullable), `type` (enum, §6), `confidence` (`sure`\|`needs_review`), `amount_paise` (nullable only for purely informational types `request_itemisation`, `not_checked`, `suspicious_instruction_in_document`, and for `package_match_needs_review` when no candidate package rate is available per FR-09), `excluded_from_total` (bool), `citation_document`, `citation_section`, `citation_version`, `citation_chunk` (nullable when citing a rate entry rather than a policy clause), `explanation` (LLM-narrated text, nullable until agent runs), `status` (finding state machine, §4, default `proposed`), `created_at`, `updated_at`.
-CHECK: `bill_line_id IS NOT NULL OR rate_entry_id IS NOT NULL` (FR-27). Unique: (`case_id`, `bill_line_id`, `type`) — prevents duplicate findings of the same type on the same line.
+`id` PK, `case_id` FK→cases, `analysis_run` (integer, copied from `cases.analysis_run` when the finding is created), `bill_line_id` FK→bill_lines (nullable), `rate_entry_id` FK→rate_entries (nullable), `type` (enum, §6), `confidence` (`sure`\|`needs_review`), `amount_paise` (nullable only for purely informational types `request_itemisation`, `suspicious_instruction_in_document`, and for `package_match_needs_review` when no candidate package rate is available per FR-09; `not_checked` carries the line amount, FR-15), `excluded_from_total` (bool), `citation_document`, `citation_section`, `citation_version`, `citation_chunk` (nullable when citing a rate entry rather than a policy clause), `explanation` (LLM-narrated text, nullable until agent runs), `status` (finding state machine, §4: `proposed`\|`approved`\|`rejected`\|`superseded`, default `proposed`), `created_at`, `updated_at`.
+CHECK: `bill_line_id IS NOT NULL OR rate_entry_id IS NOT NULL` (FR-27). Unique: (`case_id`, `analysis_run`, `bill_line_id`, `type`) — prevents duplicate findings of the same type on the same line within one analysis run.
+Every finding query, total, review queue, letter and MCP tool uses only findings whose `analysis_run` equals the case's current `cases.analysis_run`.
 
 **`reviews`**
 `id` PK, `finding_id` FK→findings, `reviewer_id` (actor_id), `action` (`approve`\|`reject`), `reason` (text, required when `action = reject`), `edited_explanation` (text, nullable — the only finding field a reviewer may change besides status; see revised FR-17), `created_at`.
@@ -111,7 +121,7 @@ Append-only: no update/delete path exists in the API (FR-28).
 - **FR-01** Upload a bill and a policy/scheme document to create a case (status `uploaded`).
 - **FR-02** Extract structured line items (description, quantity, rate, amount, category) from the bill: deterministic parsing first, LLM fallback only for messy columns; fallback output must still pass FR-03. `category` is set from the bill's section header or item code, and left NULL when it cannot be determined.
 - **FR-03** Extraction gate, run before any matching/findings: sum of line amounts == printed grand total (tolerance ≤100 paise) AND every line's `quantity × rate == amount`. On failure → `extraction_mismatch`, no matching or findings run.
-- **FR-04** Reviewer corrects lines in the UI; every correction stored as an audit event (actor, line, old value, new value); the extraction gate re-runs after each correction.
+- **FR-04** Reviewer corrects lines in the UI; every correction stored as an audit event (actor, line, old value, new value); the extraction gate re-runs after each correction. A correction is allowed from `extraction_mismatch`, and from `extracted`, `analysed`, `analysis_partial` or `in_review` only while no finding in the current analysis run is `approved` (otherwise `409`). A correction from one of those four states marks every current `proposed` finding `superseded` (audited, never deleted), increments `cases.analysis_run`, sets the case to `uploaded` and re-runs the gate (§4).
 - **FR-05** Rate lookup is an exact structured match by package/procedure code against the applicable rate table (PMJAY/CGHS/private) — never fuzzy or embedding-based.
 - **FR-06** Policy clause matching uses BM25 RAG scoped to the policy document attached to the current case (filtered by `policy_id` and `scheme`), using only the version whose `effective_from`/`effective_to` covers the admission date.
 - **FR-07** `check_arithmetic` runs in `rules.py` for every line: `quantity × rate == amount`, and sum of lines == bill total. There is no finding type for an arithmetic mismatch: a mismatch is handled only by the FR-03 extraction gate (case status `extraction_mismatch`, no matching or findings run).
@@ -123,10 +133,10 @@ Append-only: no update/delete path exists in the API (FR-28).
 - **FR-13** Unmatched line checked against policy exclusion clauses via `search_policy`; exclusion match → finding `possible_non_payable` (`needs_review`), amount = full line amount from the bill, citing the exact clause.
 - **FR-14** Vague/unitemised lines (misc/sundry/other/unitemised service charges) → finding `request_itemisation` (`needs_review`, informational), excluded from the overcharge total.
 - **FR-15** Every other unmatched line → one `not_checked` finding per line (`bill_line_id` set, `amount_paise` = that line's amount), informational only, excluded from both the overcharge total and the golden-set recall/precision metric. The UI aggregates these into a single `not_checked: N items, ₹X` display (FR-30).
-- **FR-16** The headline overcharge total is computed in `rules.py` from `sure` findings only, non-overlapping — every paise of overcharge is attributed to exactly one finding; no double counting between a package finding and the line-level findings it supersedes. `needs_review` finding amounts (`possible_duplicate`, `possible_non_payable`, `package_match_needs_review`) are summed separately as the "possibly also" total and never folded into the headline total. `estimated_proportionate_deduction`, `request_itemisation` and `not_checked` are in neither total.
-- **FR-17** *(revised)* A reviewer may approve or reject each finding, and may edit only its `explanation` text. Reviewers can never edit a finding's `amount_paise` — amounts change only via FR-04 line correction (which triggers re-analysis). Subject to the four-eyes rule (§2).
+- **FR-16** The headline overcharge total is computed in `rules.py` from `sure` findings of the current analysis run only, non-overlapping — every paise of overcharge is attributed to exactly one finding; no double counting between a package finding and the line-level findings it supersedes. `needs_review` finding amounts (`possible_duplicate`, `possible_non_payable`, `package_match_needs_review`) are summed separately as the "possibly also" total and never folded into the headline total. `estimated_proportionate_deduction`, `request_itemisation` and `not_checked` are in neither total.
+- **FR-17** *(revised)* A reviewer may approve or reject each finding, and may edit only its `explanation` text. Reviewers can never edit a finding's `amount_paise` — amounts change only via FR-04 line correction (which supersedes the current proposed findings and starts a new analysis run). Subject to the four-eyes rule (§2). The first review on a case moves it from `analysed`/`analysis_partial` to `in_review`; when no `proposed` findings remain, the case moves to `approved` if at least one finding is approved, otherwise to `closed_no_findings` (§4).
 - **FR-18** A rejection and its reason are stored (`reviews.reason`) and written to `agent_memory` keyed by `scope` (finding type + scheme); the reason is masked by SEC-02 pass 1 and pass 2 before storage, because memory is later sent to the LLM. A subsequent agent run — on this case or any future case sharing that scope — recalls it via `recall_reviewer_feedback` and reflects it in the finding's explanation.
-- **FR-19** The dispute letter is drafted from approved findings only, citing the exact bill line, the rule it breaks, and the source citation. The letter total is the sum of `amount_paise` of the approved findings included, computed in `rules.py`. Generation only — the letter is never sent by the system.
+- **FR-19** The dispute letter is drafted from approved findings only, citing the exact bill line, the rule it breaks, and the source citation. The letter total, computed in `rules.py`, is the sum of `amount_paise` of approved findings whose type counts toward the FR-16 headline or "possibly also" total, with a non-null amount and `excluded_from_total = false` (so a package finding and the line findings it supersedes are never both added). Approved `estimated_proportionate_deduction`, `request_itemisation`, `not_checked` and `suspicious_instruction_in_document` findings are listed in the letter as information only and never added to the total. Generation only — the letter is never sent by the system.
 - **FR-20** A review queue lists cases/findings with status `in_review` (or `analysed`/`analysis_partial` awaiting first review).
 - **FR-21** A health endpoint reports service status with no auth required.
 - **FR-22** The MCP server exposes exactly 4 read-only tools: `list_flagged_cases`, `get_findings`, `search_rates`, `get_stats`.
@@ -147,7 +157,7 @@ Append-only: no update/delete path exists in the API (FR-28).
 - **AI-03** Every LLM call enforces a strict JSON output schema; malformed output is treated as a failure under AI-02.
 - **AI-04** Confidence labels are set only by code, never by the LLM: deterministic finding types are `sure`, except `possible_duplicate` which is `needs_review` (FR-08); LLM/RAG-dependent finding types are `needs_review`. The LLM never emits or raises a confidence value.
 - **AI-05** The LLM narrates findings in plain English only — it never writes, computes, or invents an `amount_paise`. Every amount traces to a bill line or rate entry (FR-27).
-- **AI-06** On agent/LLM failure: case status → `analysis_partial`; API returns `503` with `{detail, case_id}`; UI shows the deterministic findings with a "rules-only, no AI explanation" badge and a Retry action (FR-30). Truncated agent output is never shown as final.
+- **AI-06** On agent/LLM failure: case status → `analysis_partial`; API returns `503` with `{detail, case_id}`; UI shows the deterministic findings with a "rules-only, no AI explanation" badge and a Retry action (FR-30). Retry calls `POST /cases/{case_id}/analyse` on the `analysis_partial` case: only the agent re-runs, and the existing rules findings are kept, not recomputed (§4). Truncated agent output is never shown as final.
 
 ## 8. Agent
 
@@ -173,6 +183,7 @@ A separate, read-only MCP server (FR-22–FR-24) lets an outside AI client (e.g.
 - **SEC-08** `.env` is never committed; secrets are read from the environment only.
 - **SEC-09** The dispute letter is stored masked: `letters.content` keeps tokens such as `[PATIENT]` and `[UHID]`. Real patient details are read from `case_identity` and substituted only in the response to `GET /cases/{case_id}/letter` (view/download) — never persisted and never sent to the LLM.
 - **SEC-10** Claude Code dev guardrails: hooks block edits to `.env`, `*.db`, and `.git/`, and run the test suite after each edit.
+- **SEC-11** Only masking pass 1 (`app/masking.py`, SEC-02) and letter view rendering (`app/letters.py`, SEC-09) read `case_identity`; no other module references the table or its model.
 
 ## 11. Non-functional requirements
 
@@ -182,6 +193,7 @@ A separate, read-only MCP server (FR-22–FR-24) lets an outside AI client (e.g.
 - **NFR-04** The fake-LLM end-to-end test (upload → letter) completes in under 10 seconds, measured with `time.perf_counter`.
 - **NFR-05** Golden-set evaluation: 10 bills, 20 labelled overcharges covering every finding type; bar is recall ≥90% (18/20, matching type + `bill_line_id` + `amount_paise`) AND precision ≥90%. Two runners: the CI-gating test `tests/test_golden.py::test_nfr05_golden_set_recall_and_precision` (fake LLM, deterministic, offline) and the separate real-LLM runner `evals/run_golden.py`, which writes results to `docs/EVALS.md` and is not a pytest test ID.
 - **NFR-06** MCP server test asserts no tool name contains a write verb and no tool output contains a PHI pattern (name/UHID/phone/Aadhaar/email/address).
+- **NFR-07** Import layering is acyclic and follows `docs/ARCHITECTURE.md` §1: routes → services → rules/rag/masking → models/db; agent → llm; nothing imports `app/routes.py`; `rules.py`, `rag.py` and `masking.py` never import `llm.py` or `agent.py`; `ui/app.py` imports nothing from `app/`.
 
 ## 12. API table
 
@@ -191,10 +203,10 @@ All endpoints below are FastAPI, JSON in/out unless noted. `Auth` = `API key` me
 |---|---|---|---|---|---|
 | POST | `/cases` | API key + X-Actor-Id | bill lines + policy/scheme reference + `admission_date`/`discharge_date` | `case` (status `uploaded`) | `400` invalid input or missing `X-Actor-Id`, `401` unauthorized |
 | GET | `/cases/{case_id}` | API key | — | `case` + `bill_lines` + `findings` | `401`, `404` |
-| POST | `/cases/{case_id}/lines/{line_id}/correct` | API key + X-Actor-Id | `{amount_paise?, quantity?, rate_paise?, reason}` | updated `bill_line` + `audit_event`; gate re-run result | `400` missing `X-Actor-Id`, `401`, `404`, `409` invalid state (FR-29) |
-| POST | `/cases/{case_id}/analyse` | API key + X-Actor-Id | — | `case` with `findings` (status `analysed`), or `503` (AI-06) | `400` missing `X-Actor-Id`, `401`, `404`, `409` invalid state, `503` agent failure |
+| POST | `/cases/{case_id}/lines/{line_id}/correct` | API key + X-Actor-Id | `{amount_paise?, quantity?, rate_paise?, reason}` | updated `bill_line` + `audit_event`; gate re-run result | `400` missing `X-Actor-Id`, `401`, `404`, `409` invalid state or an approved finding exists in the current run (FR-04, FR-29) |
+| POST | `/cases/{case_id}/analyse` | API key + X-Actor-Id | — (allowed from `extracted`, or `analysis_partial` as a retry, AI-06) | `case` with `findings` (status `analysed`), or `503` (AI-06) | `400` missing `X-Actor-Id`, `401`, `404`, `409` invalid state, `503` agent failure |
 | GET | `/cases/{case_id}/findings` | API key | — | `finding[]` | `401`, `404` |
-| POST | `/findings/{finding_id}/review` | API key + X-Actor-Id | `{action: approve\|reject, reason?, edited_explanation?}` | updated `finding` + `review` | `400` missing `X-Actor-Id`, `401`, `403` four-eyes violation, `404`, `409` invalid transition |
+| POST | `/findings/{finding_id}/review` | API key + X-Actor-Id | `{action: approve\|reject, reason?, edited_explanation?}` | updated `finding` + `review`; case moves to `in_review` on first review, then `approved`/`closed_no_findings` when none remain `proposed` (FR-17) | `400` missing `X-Actor-Id`, `401`, `403` four-eyes violation, `404`, `409` invalid transition |
 | POST | `/cases/{case_id}/letter` | API key + X-Actor-Id | — | `letter` (masked `content`) | `400` missing `X-Actor-Id`, `401`, `404`, `409` no approved findings / invalid state |
 | GET | `/cases/{case_id}/letter` | API key | — | `letter` with real details from `case_identity` substituted in the response only (SEC-09) | `401`, `404` |
 | GET | `/review-queue` | API key | — | `case[]` awaiting review | `401` |
@@ -262,16 +274,18 @@ Every requirement ID maps to exactly one pytest test that gates it in CI (fake L
 | SEC-08 | `tests/test_security.py::test_sec08_env_not_committed` |
 | SEC-09 | `tests/test_security.py::test_sec09_letter_stored_masked_filled_on_view` |
 | SEC-10 | `tests/test_security.py::test_sec10_dev_hooks_block_protected_paths` |
+| SEC-11 | `tests/test_security.py::test_sec11_case_identity_readers_only` |
 | NFR-01 | `tests/test_nfr.py::test_nfr01_dependencies_match_lockfile` |
 | NFR-02 | `tests/test_nfr.py::test_nfr02_tests_run_with_fake_llm_only` |
 | NFR-03 | `tests/test_nfr.py::test_nfr03_datetimes_are_utc` |
 | NFR-04 | `tests/test_nfr.py::test_nfr04_end_to_end_under_ten_seconds` |
 | NFR-05 | `tests/test_golden.py::test_nfr05_golden_set_recall_and_precision` |
 | NFR-06 | `tests/test_mcp.py::test_nfr06_mcp_read_only_no_phi` |
+| NFR-07 | `tests/test_nfr.py::test_nfr07_import_layering_is_acyclic` |
 
 ## 14. Definition of Done
 
-- All 58 requirement IDs (§13) have a passing pytest test, run offline against the fake LLM (NFR-02), gating CI.
+- All 60 requirement IDs (§13) have a passing pytest test, run offline against the fake LLM (NFR-02), gating CI.
 - `evals/run_golden.py` runs against the real LLM and writes results to `docs/EVALS.md`, meeting NFR-05 (recall ≥90%, precision ≥90% on the 20-item golden set).
 - The MCP server passes NFR-06 (no write verbs, no PHI in any tool output) and is demonstrable via `/mcp` from an external client (FR-22–FR-24).
 - The scripted demo (upload → dispute letter) completes in under 3 minutes, plus the ~30s MCP coda, per [DECISIONS.md #13](DECISIONS.md#13-demo-script).
@@ -305,3 +319,4 @@ do not flag
 | 2026-09-26 | NFR-01 Python version changed from 3.12 to 3.13 to match the installed interpreter and `.venv`; POLICY §7 and CLAUDE.md aligned. |
 | 2026-09-26 | Settled three gaps: FR-16/FR-31 headline total counts `sure` findings only, `needs_review` amounts shown as a separate "Possibly also ₹Y — needs review" line, FR-19 letter total = sum of approved findings; FR-12 integer floor formula and new `bill_lines.category` column (FR-02 extraction, deduction only for `doctor_fee`/`nursing`/`ot`/`investigation`, NULL excluded); FR-07 states arithmetic mismatch has no finding type and is handled only by the FR-03 gate. |
 | 2026-09-26 | Resolved 11 spec-review findings: renamed the FR-07 test; FR-06 `doc_id` → `policy_id`; FR-27 citation mapping for rate-derived findings and for `package_match_needs_review`; FR-09 case-level `package_code` path and `package_match_needs_review` citation/NULL-amount rule (added to §5's nullable-amount list); FR-15 one `not_checked` finding per line, UI-aggregated; FR-08 one `possible_duplicate` finding per extra occurrence; FR-11 explicit amount formula; NFR-01 notes `pydantic` v2 is a FastAPI dependency, not a new one (POLICY §7 aligned); SEC-06 closed pattern list moved to new Appendix A; §2 four-eyes rule now cites SEC-01 and the §12 API table (`403`), FR-29 scoped to state-transition guards (`409`) only. |
+| 2026-09-26 | Resolved architecture open items: §4 retry edge `analysis_partial → analysed` (agent only, rules findings kept; AI-06); corrections allowed after analysis while no finding is approved, superseding proposed findings via new finding state `superseded` and new `cases.analysis_run`/`findings.analysis_run` (unique key now includes `analysis_run`; all queries/totals use the current run; FR-04, FR-16, FR-17); first review moves case to `in_review`, new terminal state `closed_no_findings` when all findings are rejected; FR-19 letter total counts only headline/possibly-also types with non-null amount and `excluded_from_total = false`; `not_checked` removed from §5 nullable-amount list (FR-15); added SEC-11 (case_identity readers) and NFR-07 (import layering) with tests; DoD count 58 → 60. |
