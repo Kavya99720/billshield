@@ -97,7 +97,7 @@ CHECK: `bill_line_id IS NOT NULL OR rate_entry_id IS NOT NULL` (FR-27). Unique: 
 `id` PK, `finding_id` FK→findings, `reviewer_id` (actor_id), `action` (`approve`\|`reject`), `reason` (text, required when `action = reject`), `edited_explanation` (text, nullable — the only finding field a reviewer may change besides status; see revised FR-17), `created_at`.
 
 **`letters`**
-`id` PK, `case_id` FK→cases, `finding_ids` (JSON list of approved finding IDs included), `content` (rendered text, real patient details filled in locally per SEC-09), `status` (`draft`, always — never `sent`), `generated_at`.
+`id` PK, `case_id` FK→cases, `finding_ids` (JSON list of approved finding IDs included), `content` (rendered text, stored masked with tokens such as `[PATIENT]`, `[UHID]`; real details are filled in only in the view/download response per SEC-09), `status` (`draft`, always — never `sent`), `generated_at`.
 
 **`agent_memory`**
 `id` PK, `scope` (text, `finding_type:scheme` — e.g. `possible_non_payable:PRIVATE`), `finding_type`, `reason` (rejection reason text), `source_review_id` FK→reviews, `created_at`. `recall_reviewer_feedback` reads by `scope`, so a rejection lesson applies to every future case with the same finding type and scheme, not only the case it originated from.
@@ -125,7 +125,7 @@ Append-only: no update/delete path exists in the API (FR-28).
 - **FR-15** Every other unmatched line → `not_checked: N items, ₹X` (informational only), excluded from both the overcharge total and the golden-set recall/precision metric.
 - **FR-16** The overcharge total is computed in `rules.py` from non-overlapping findings only — every paise of overcharge is attributed to exactly one finding; no double counting between a package finding and the line-level findings it supersedes.
 - **FR-17** *(revised)* A reviewer may approve or reject each finding, and may edit only its `explanation` text. Reviewers can never edit a finding's `amount_paise` — amounts change only via FR-04 line correction (which triggers re-analysis). Subject to the four-eyes rule (§2).
-- **FR-18** A rejection and its reason are stored (`reviews.reason`) and written to `agent_memory` keyed by `scope` (finding type + scheme); a subsequent agent run — on this case or any future case sharing that scope — recalls it via `recall_reviewer_feedback` and reflects it in the finding's explanation.
+- **FR-18** A rejection and its reason are stored (`reviews.reason`) and written to `agent_memory` keyed by `scope` (finding type + scheme); the reason is masked by SEC-02 pass 1 and pass 2 before storage, because memory is later sent to the LLM. A subsequent agent run — on this case or any future case sharing that scope — recalls it via `recall_reviewer_feedback` and reflects it in the finding's explanation.
 - **FR-19** The dispute letter is drafted from approved findings only, citing the exact bill line, the rule it breaks, and the source citation. Generation only — the letter is never sent by the system.
 - **FR-20** A review queue lists cases/findings with status `in_review` (or `analysed`/`analysis_partial` awaiting first review).
 - **FR-21** A health endpoint reports service status with no auth required.
@@ -171,7 +171,7 @@ A separate, read-only MCP server (FR-22–FR-24) lets an outside AI client (e.g.
 - **SEC-06** A deterministic detector in `rules.py` flags phrases such as "ignore previous instructions" and raises finding `suspicious_instruction_in_document` for reviewer attention.
 - **SEC-07** Errors are logged with `case_id` and `error_code` only — never bill text or PHI.
 - **SEC-08** `.env` is never committed; secrets are read from the environment only.
-- **SEC-09** The dispute letter is rendered locally: masked tokens are replaced with the case's real patient details (read from `case_identity`) only at letter-generation time, in the letter's stored `content` — the real values are never sent to the LLM.
+- **SEC-09** The dispute letter is stored masked: `letters.content` keeps tokens such as `[PATIENT]` and `[UHID]`. Real patient details are read from `case_identity` and substituted only in the response to `GET /cases/{case_id}/letter` (view/download) — never persisted and never sent to the LLM.
 - **SEC-10** Claude Code dev guardrails: hooks block edits to `.env`, `*.db`, and `.git/`, and run the test suite after each edit.
 
 ## 11. Non-functional requirements
@@ -195,8 +195,8 @@ All endpoints below are FastAPI, JSON in/out unless noted. `Auth` = `API key` me
 | POST | `/cases/{case_id}/analyse` | API key + X-Actor-Id | — | `case` with `findings` (status `analysed`), or `503` (AI-06) | `400` missing `X-Actor-Id`, `401`, `404`, `409` invalid state, `503` agent failure |
 | GET | `/cases/{case_id}/findings` | API key | — | `finding[]` | `401`, `404` |
 | POST | `/findings/{finding_id}/review` | API key + X-Actor-Id | `{action: approve\|reject, reason?, edited_explanation?}` | updated `finding` + `review` | `400` missing `X-Actor-Id`, `401`, `403` four-eyes violation, `404`, `409` invalid transition |
-| POST | `/cases/{case_id}/letter` | API key + X-Actor-Id | — | `letter` | `400` missing `X-Actor-Id`, `401`, `404`, `409` no approved findings / invalid state |
-| GET | `/cases/{case_id}/letter` | API key | — | `letter` | `401`, `404` |
+| POST | `/cases/{case_id}/letter` | API key + X-Actor-Id | — | `letter` (masked `content`) | `400` missing `X-Actor-Id`, `401`, `404`, `409` no approved findings / invalid state |
+| GET | `/cases/{case_id}/letter` | API key | — | `letter` with real details from `case_identity` substituted in the response only (SEC-09) | `401`, `404` |
 | GET | `/review-queue` | API key | — | `case[]` awaiting review | `401` |
 | POST | `/admin/rate-tables` | API key + X-Actor-Id | CSV file + `scheme`, `effective_from`, `effective_to` | `rate_table` + `rate_entries` count | `400` invalid input or missing `X-Actor-Id`, `401` |
 | POST | `/admin/policies` | API key + X-Actor-Id | `.md`/`.txt` file + `scheme`, `effective_from`, `effective_to` | `policy` + `policy_chunks` count | `400` invalid input or missing `X-Actor-Id`, `401` |
@@ -227,7 +227,7 @@ Every requirement ID maps to exactly one pytest test that gates it in CI (fake L
 | FR-15 | `tests/test_functional.py::test_fr15_unmatched_line_not_checked` |
 | FR-16 | `tests/test_functional.py::test_fr16_overcharge_total_no_double_counting` |
 | FR-17 | `tests/test_functional.py::test_fr17_review_edits_explanation_not_amount` |
-| FR-18 | `tests/test_functional.py::test_fr18_rejection_reason_recalled_in_memory` |
+| FR-18 | `tests/test_functional.py::test_fr18_rejection_reason_masked_and_recalled_in_memory` |
 | FR-19 | `tests/test_functional.py::test_fr19_letter_uses_approved_findings_only` |
 | FR-20 | `tests/test_functional.py::test_fr20_review_queue_lists_pending_cases` |
 | FR-21 | `tests/test_functional.py::test_fr21_health_endpoint_no_auth` |
@@ -260,7 +260,7 @@ Every requirement ID maps to exactly one pytest test that gates it in CI (fake L
 | SEC-06 | `tests/test_security.py::test_sec06_injection_phrase_detected` |
 | SEC-07 | `tests/test_security.py::test_sec07_logs_contain_no_phi` |
 | SEC-08 | `tests/test_security.py::test_sec08_env_not_committed` |
-| SEC-09 | `tests/test_security.py::test_sec09_letter_rendered_locally_not_sent_to_llm` |
+| SEC-09 | `tests/test_security.py::test_sec09_letter_stored_masked_filled_on_view` |
 | SEC-10 | `tests/test_security.py::test_sec10_dev_hooks_block_protected_paths` |
 | NFR-01 | `tests/test_nfr.py::test_nfr01_dependencies_match_lockfile` |
 | NFR-02 | `tests/test_nfr.py::test_nfr02_tests_run_with_fake_llm_only` |
@@ -284,3 +284,4 @@ Every requirement ID maps to exactly one pytest test that gates it in CI (fake L
 |---|---|
 | 2026-09-26 | Initial SPEC.md written from BRIEF.md and DECISIONS.md. |
 | 2026-09-26 | Fixed data-model gaps: added `bill_lines.code`, `case_identity` table, `cases.bill_total_paise`/`package_code`, `policy_limits` table; changed `possible_duplicate` confidence to `needs_review`; reworked `agent_memory` to recall by `scope` instead of `case_id`; added `X-Actor-Id` header requirement (SEC-01); pre-approved `pypdf` and corrected the NFR-05 CI test path. |
+| 2026-09-26 | Aligned with POLICY.md: `letters.content` stored masked, real details substituted only in the `GET /cases/{case_id}/letter` response (SEC-09, test renamed); rejection reasons masked before storage in `agent_memory` (FR-18, test extended to assert masking and recall). |
