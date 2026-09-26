@@ -16,7 +16,7 @@ Python 3.13, FastAPI, SQLAlchemy 2, SQLite (billshield.db), pydantic v2, Streaml
 No other dependency without asking first.
 
 ## Layout
-- app/: main.py, db.py, models.py, schemas.py, routes.py, auth.py, masking.py, rag.py, rules.py, agent.py, llm.py, letters.py
+- app/: main.py, db.py, models.py, schemas.py, routes.py, auth.py, services.py, extract.py, masking.py, rag.py, rules.py, agent.py, llm.py, letters.py (module map and import layering: docs/ARCHITECTURE.md, NFR-07)
 - mcp_server.py — read-only MCP server (stdio)
 - ui/app.py — Streamlit UI
 - scripts/ — data loading and utilities
