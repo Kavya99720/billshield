@@ -1,6 +1,6 @@
 // SYNTHETIC fixtures only (POLICY §1) -- no real patient data.
 import { http, HttpResponse } from "msw";
-import type { CaseDetailOut, CaseOut, MeOut } from "../api/types";
+import type { CaseDetailOut, CaseOut, LetterOut, MeOut, ReviewAction, ReviewOut } from "../api/types";
 
 export const SYNTHETIC_ME: MeOut = {
   username: "test-reviewer-1",
@@ -80,10 +80,83 @@ export const SYNTHETIC_CASE_DETAIL: CaseDetailOut = {
   gate_reasons: [],
 };
 
+export const SYNTHETIC_LETTER: LetterOut = {
+  id: 1,
+  case_id: 1,
+  finding_ids: [101],
+  content: "Dear Hospital,\n\nRe: [PATIENT], UHID [UHID]\n\nThis is a draft dispute letter.",
+  status: "draft",
+  generated_at: "2026-06-05T00:00:00Z",
+};
+
+// A mutable working copy of the case detail, reset between tests (see
+// resetMutableCaseDetail, called from test/setup.ts's afterEach). The default
+// POST /findings/:id/review handler below updates this copy and the default
+// GET /cases/:id handler serves it, so a test can approve/reject through the real
+// UI flow and see the change reflected on refetch without re-mocking every case.
+let mutableCaseDetail: CaseDetailOut = structuredClone(SYNTHETIC_CASE_DETAIL);
+
+export function resetMutableCaseDetail(): void {
+  mutableCaseDetail = structuredClone(SYNTHETIC_CASE_DETAIL);
+}
+
+export function getMutableCaseDetail(): CaseDetailOut {
+  return mutableCaseDetail;
+}
+
+// Shared by the default review handler and any test that needs to simulate a slow
+// response (e.g. an in-flight/double-submit test) while still reflecting the change
+// on the next GET /cases/:id, exactly as the real API would.
+export function applyReview(findingId: number, action: ReviewAction, reason?: string): ReviewOut | null {
+  const finding = mutableCaseDetail.findings.find((f) => f.id === findingId);
+  if (!finding) return null;
+  const updatedFinding = { ...finding, status: action === "approve" ? ("approved" as const) : ("rejected" as const) };
+  mutableCaseDetail = {
+    ...mutableCaseDetail,
+    findings: mutableCaseDetail.findings.map((f) => (f.id === findingId ? updatedFinding : f)),
+  };
+  return {
+    id: findingId * 10,
+    finding_id: findingId,
+    reviewer_id: SYNTHETIC_ME.username,
+    action,
+    reason: reason ?? null,
+    edited_explanation: null,
+    created_at: "2026-06-02T00:00:00Z",
+  };
+}
+
+// Every POST /findings/:id/review call this test run has made, in order -- so a test
+// can assert exactly what was sent (CSRF header, body shape) and how many requests
+// actually fired (e.g. that a disabled button never double-submits).
+export interface CapturedReview {
+  findingId: number;
+  csrfToken: string | null;
+  body: { action: ReviewAction; reason?: string };
+}
+
+export const capturedReviews: CapturedReview[] = [];
+
+export function resetCapturedReviews(): void {
+  capturedReviews.length = 0;
+}
+
+// Every POST /cases/:id/letter call this test run has made (FR-37).
+export interface CapturedLetterGenerate {
+  caseId: number;
+  csrfToken: string | null;
+}
+
+export const capturedLetterGenerate: CapturedLetterGenerate[] = [];
+
+export function resetCapturedLetterGenerate(): void {
+  capturedLetterGenerate.length = 0;
+}
+
 export const handlers = [
   http.get("/api/auth/me", () => HttpResponse.json(SYNTHETIC_ME)),
   http.get("/api/review-queue", () => HttpResponse.json([SYNTHETIC_CASE])),
-  http.get("/api/cases/:id", () => HttpResponse.json(SYNTHETIC_CASE_DETAIL)),
+  http.get("/api/cases/:id", () => HttpResponse.json(mutableCaseDetail)),
   http.post("/api/auth/login", async ({ request }) => {
     const body = (await request.json()) as { username: string; password: string };
     if (body.username === SYNTHETIC_ME.username && body.password === "correct-password") {
@@ -92,4 +165,24 @@ export const handlers = [
     return HttpResponse.json({ detail: "invalid username or password" }, { status: 401 });
   }),
   http.post("/api/auth/logout", () => new HttpResponse(null, { status: 204 })),
+
+  // FR-36
+  http.post("/api/findings/:id/review", async ({ request, params }) => {
+    const findingId = Number(params.id);
+    const body = (await request.json()) as { action: ReviewAction; reason?: string };
+    capturedReviews.push({ findingId, csrfToken: request.headers.get("X-CSRF-Token"), body });
+
+    const review = applyReview(findingId, body.action, body.reason);
+    if (!review) return HttpResponse.json({ detail: `finding ${findingId} not found` }, { status: 404 });
+
+    const updatedFinding = mutableCaseDetail.findings.find((f) => f.id === findingId)!;
+    return HttpResponse.json({ finding: updatedFinding, review });
+  }),
+
+  // FR-37
+  http.post("/api/cases/:id/letter", ({ request, params }) => {
+    capturedLetterGenerate.push({ caseId: Number(params.id), csrfToken: request.headers.get("X-CSRF-Token") });
+    return HttpResponse.json(SYNTHETIC_LETTER, { status: 201 });
+  }),
+  http.get("/api/cases/:id/letter", () => HttpResponse.json(SYNTHETIC_LETTER)),
 ];

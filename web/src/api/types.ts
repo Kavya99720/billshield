@@ -107,3 +107,37 @@ export interface CaseDetailOut {
   totals: TotalsOut;
   gate_reasons: string[];
 }
+
+// FR-36: POST /findings/{id}/review. No amount field -- reviewers may only approve,
+// reject or edit the explanation text, and this UI never sends edited_explanation.
+export type ReviewAction = "approve" | "reject";
+
+export interface ReviewRequest {
+  action: ReviewAction;
+  reason?: string;
+}
+
+export interface ReviewOut {
+  id: number;
+  finding_id: number;
+  reviewer_id: string;
+  action: ReviewAction;
+  reason: string | null;
+  edited_explanation: string | null;
+  created_at: string;
+}
+
+export interface ReviewResultOut {
+  finding: FindingOut;
+  review: ReviewOut;
+}
+
+// FR-37: POST/GET /cases/{id}/letter.
+export interface LetterOut {
+  id: number;
+  case_id: number;
+  finding_ids: number[];
+  content: string;
+  status: "draft";
+  generated_at: string;
+}

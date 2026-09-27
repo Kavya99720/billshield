@@ -2,11 +2,17 @@ import "@testing-library/jest-dom/vitest";
 import { afterAll, afterEach, beforeAll } from "vitest";
 import { cleanup } from "@testing-library/react";
 import { server } from "./server";
+import { resetCapturedLetterGenerate, resetCapturedReviews, resetMutableCaseDetail } from "./handlers";
 
 // onUnhandledRequest: "error" -- no test may reach a real network; every request
 // must be mocked (NFR-02's fake-only rule, applied to this frontend suite too).
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
-afterEach(() => server.resetHandlers());
+afterEach(() => {
+  server.resetHandlers();
+  resetMutableCaseDetail();
+  resetCapturedReviews();
+  resetCapturedLetterGenerate();
+});
 afterAll(() => server.close());
 
 // RTL's own auto-cleanup only registers itself against a global `afterEach`, which
