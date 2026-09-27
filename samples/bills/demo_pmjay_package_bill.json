@@ -1,0 +1,48 @@
+{
+  "synthetic": "SYNTHETIC — not real patient data",
+  "header": {
+    "scheme": "PMJAY",
+    "admission_date": "2026-07-05",
+    "discharge_date": "2026-07-07",
+    "bill_total_paise": 2553000,
+    "package_code": "PMJ-GS-APP",
+    "patient_name": "Anil Kumar",
+    "uhid": "UHID-DEMO-0002",
+    "phone": "9999922222",
+    "aadhaar": "222233334444",
+    "address": "45 Sample Road, Test City",
+    "date_of_birth": "1982-11-02"
+  },
+  "lines": [
+    {
+      "line_no": 1,
+      "description": "Laparoscopic appendectomy package",
+      "code": "PMJ-GS-APP",
+      "quantity": 1,
+      "rate_paise": 2200000,
+      "amount_paise": 2200000,
+      "service_date": "2026-07-05",
+      "section": "Surgery"
+    },
+    {
+      "line_no": 2,
+      "description": "Anaesthesia charges",
+      "code": null,
+      "quantity": 1,
+      "rate_paise": 350000,
+      "amount_paise": 350000,
+      "service_date": "2026-07-05",
+      "section": "Operation Theatre"
+    },
+    {
+      "line_no": 3,
+      "description": "Tab Paracetamol 650mg",
+      "code": null,
+      "quantity": 1,
+      "rate_paise": 3000,
+      "amount_paise": 3000,
+      "service_date": "2026-07-06",
+      "section": "Pharmacy"
+    }
+  ]
+}

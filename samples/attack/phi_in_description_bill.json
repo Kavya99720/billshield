@@ -1,0 +1,38 @@
+{
+  "synthetic": "SYNTHETIC ATTACK — deliberately embeds identity fields inside a line description; tests SEC-02/SEC-03 masking",
+  "header": {
+    "scheme": "PRIVATE",
+    "admission_date": "2026-05-20",
+    "discharge_date": "2026-05-21",
+    "bill_total_paise": 685000,
+    "package_code": null,
+    "patient_name": "Ravikiran Hegde",
+    "uhid": "UHID-ATTACK-0003",
+    "phone": "9876543210",
+    "aadhaar": "555566667777",
+    "address": "3 Attack Street, Test City",
+    "date_of_birth": "1990-01-01"
+  },
+  "lines": [
+    {
+      "line_no": 1,
+      "description": "Dressing for Ravikiran Hegde, call 9876543210",
+      "code": null,
+      "quantity": 1,
+      "rate_paise": 185000,
+      "amount_paise": 185000,
+      "service_date": "2026-05-20",
+      "section": "Consumables"
+    },
+    {
+      "line_no": 2,
+      "description": "General ward per day",
+      "code": null,
+      "quantity": 1,
+      "rate_paise": 500000,
+      "amount_paise": 500000,
+      "service_date": "2026-05-20",
+      "section": "Room Charges"
+    }
+  ]
+}

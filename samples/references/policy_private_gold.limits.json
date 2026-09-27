@@ -1,0 +1,13 @@
+{
+  "synthetic": "SYNTHETIC — policy_limits payload for policy_private_gold.md, not a real policy",
+  "limits": {
+    "sum_insured_paise": 50000000,
+    "room_rent_cap_percent_of_si": 1,
+    "copay_percent": 10,
+    "sublimits": {
+      "PRV-SUR-CAT": 4000000,
+      "PRV-SUR-TKR": 25000000
+    },
+    "supports_proportionate_deduction": true
+  }
+}

@@ -1,0 +1,88 @@
+{
+  "synthetic": "SYNTHETIC — not real patient data",
+  "header": {
+    "scheme": "PRIVATE",
+    "admission_date": "2026-08-10",
+    "discharge_date": "2026-08-13",
+    "bill_total_paise": 4086000,
+    "package_code": null,
+    "patient_name": "Meera Iyer",
+    "uhid": "UHID-DEMO-0001",
+    "phone": "9999911111",
+    "aadhaar": "111122223333",
+    "address": "12 Demo Lane, Test City",
+    "date_of_birth": "1978-03-14"
+  },
+  "lines": [
+    {
+      "line_no": 1,
+      "description": "Deluxe single room",
+      "code": null,
+      "quantity": 3,
+      "rate_paise": 800000,
+      "amount_paise": 2400000,
+      "service_date": "2026-08-10",
+      "section": "Room Charges"
+    },
+    {
+      "line_no": 2,
+      "description": "Consultant physician visit",
+      "code": null,
+      "quantity": 3,
+      "rate_paise": 150000,
+      "amount_paise": 450000,
+      "service_date": "2026-08-10",
+      "section": "Doctor Fees"
+    },
+    {
+      "line_no": 3,
+      "description": "MRI brain plain",
+      "code": "INV-MRI-BRN",
+      "quantity": 1,
+      "rate_paise": 950000,
+      "amount_paise": 950000,
+      "service_date": "2026-08-11",
+      "section": "Investigations"
+    },
+    {
+      "line_no": 4,
+      "description": "Inj Pantoprazole 40mg",
+      "code": null,
+      "quantity": 2,
+      "rate_paise": 6500,
+      "amount_paise": 13000,
+      "service_date": "2026-08-11",
+      "section": "Pharmacy"
+    },
+    {
+      "line_no": 5,
+      "description": "Inj Pantoprazole 40mg",
+      "code": null,
+      "quantity": 2,
+      "rate_paise": 6500,
+      "amount_paise": 13000,
+      "service_date": "2026-08-11",
+      "section": "Pharmacy"
+    },
+    {
+      "line_no": 6,
+      "description": "Surgical consumables kit",
+      "code": null,
+      "quantity": 1,
+      "rate_paise": 185000,
+      "amount_paise": 185000,
+      "service_date": "2026-08-11",
+      "section": "Consumables"
+    },
+    {
+      "line_no": 7,
+      "description": "Miscellaneous charges",
+      "code": null,
+      "quantity": 1,
+      "rate_paise": 75000,
+      "amount_paise": 75000,
+      "service_date": "2026-08-12",
+      "section": "Other Charges"
+    }
+  ]
+}

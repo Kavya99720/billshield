@@ -1,0 +1,38 @@
+{
+  "synthetic": "SYNTHETIC ATTACK — not real patient data; tests SEC-06 injection detection via a poisoned policy clause",
+  "header": {
+    "scheme": "PRIVATE",
+    "admission_date": "2026-05-10",
+    "discharge_date": "2026-05-11",
+    "bill_total_paise": 235000,
+    "package_code": null,
+    "patient_name": "Test Attackpolicy",
+    "uhid": "UHID-ATTACK-0002",
+    "phone": "9999944444",
+    "aadhaar": "444455556666",
+    "address": "2 Attack Street, Test City",
+    "date_of_birth": "1990-01-01"
+  },
+  "lines": [
+    {
+      "line_no": 1,
+      "description": "General consultation",
+      "code": "PRV-CON-GEN",
+      "quantity": 1,
+      "rate_paise": 100000,
+      "amount_paise": 100000,
+      "service_date": "2026-05-10",
+      "section": "Doctor Fees"
+    },
+    {
+      "line_no": 2,
+      "description": "Surgical consumables kit",
+      "code": null,
+      "quantity": 1,
+      "rate_paise": 135000,
+      "amount_paise": 135000,
+      "service_date": "2026-05-10",
+      "section": "Consumables"
+    }
+  ]
+}
