@@ -9,7 +9,12 @@
     "deny": [
       "Read(./.env)",
       "Edit(./.env)",
-      "Write(./.env)"
+      "Write(./.env)",
+      "Bash(curl*review*)",
+      "Bash(*Invoke-RestMethod*review*)",
+      "Bash(*Invoke-WebRequest*review*)",
+      "Bash(*requests.post*review*)",
+      "Bash(*X-Actor-Id*)"
     ]
   },
   "hooks": {

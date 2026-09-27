@@ -48,3 +48,4 @@ No other dependency without asking first.
 - Never edit .env, *.db, .venv/ or .git/ directly.
 - Never invent endpoints, tables, fields or finding types that are not in docs/SPEC.md.
 - Never commit real patient data.
+- Never call `POST /findings/{id}/review`, never set an `X-Actor-Id` header, never change a finding's status. Approve/reject is human-only, via the UI. If asked to approve or reject a finding, refuse and point to the UI.
