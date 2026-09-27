@@ -20,6 +20,8 @@ Out of scope: photo/OCR bill capture, actually sending letters or filing dispute
 
 **Four-eyes rule:** the actor who uploaded a case (`cases.uploaded_by`) may never be the actor who approves or rejects a finding on that case. Enforced at the API layer (SEC-01, FR-17) with a `403` on violation (§12 API table) and logged as an audit event; FR-29 covers state-transition guards (`409`) only.
 
+Actors are rows in the `reviewers` table (§5), authenticated via a server-side session (FR-32–FR-34, SEC-12–SEC-21) rather than a client-supplied header. `cases.uploaded_by` and `reviews.reviewer_id` store the session's `reviewers.username`. If a case's `uploaded_by` does not match any `reviewers.username` (e.g. a case uploaded before this SPEC change, or seeded directly), a review attempt on it returns `403` ("uploader unknown") rather than silently allowing it — the four-eyes check cannot be soundly evaluated without a known uploader identity.
+
 ## 3. Glossary
 
 | Term | Meaning |
@@ -113,8 +115,17 @@ Every finding query, total, review queue, letter and MCP tool uses only findings
 `id` PK, `scope` (text, `finding_type:scheme` — e.g. `possible_non_payable:PRIVATE`), `finding_type`, `reason` (rejection reason text), `source_review_id` FK→reviews, `created_at`. `recall_reviewer_feedback` reads by `scope`, so a rejection lesson applies to every future case with the same finding type and scheme, not only the case it originated from.
 
 **`audit_events`**
-`id` PK, `entity_type` (`case`\|`bill_line`\|`finding`\|`review`\|`letter`\|`rate_table`\|`policy`), `entity_id`, `actor_id`, `action`, `old_value` (JSON, PHI-free), `new_value` (JSON, PHI-free), `created_at`.
-Append-only: no update/delete path exists in the API (FR-28). An admin load (FR-26) audits `entity_id` = the newly created row's id, `old_value = null`, and `new_value` = non-PHI schema metadata already public in the table itself: `{scheme, name, version, entry_count}` for a rate table, `{scheme, title, version, chunk_count, has_limits}` for a policy.
+`id` PK, `entity_type` (`case`\|`bill_line`\|`finding`\|`review`\|`letter`\|`rate_table`\|`policy`\|`reviewer`\|`session`), `entity_id`, `actor_id`, `action`, `old_value` (JSON, PHI-free), `new_value` (JSON, PHI-free), `created_at`.
+Append-only: no update/delete path exists in the API (FR-28). An admin load (FR-26) audits `entity_id` = the newly created row's id, `old_value = null`, and `new_value` = non-PHI schema metadata already public in the table itself: `{scheme, name, version, entry_count}` for a rate table, `{scheme, title, version, chunk_count, has_limits}` for a policy. A reviewer create/password-reset audits `{username, role}` only — never `password_hash` (SEC-20). A session login/logout audits `{username}` only — never the raw or hashed token (SEC-16).
+
+**`reviewers`**
+`id` PK, `username` (unique, stored lowercase), `display_name`, `password_hash` (scrypt, format `scrypt$N$r$p$<salt_b64>$<hash_b64>`, SEC-20), `role` (`uploader`\|`reviewer`\|`admin`), `active` (bool, default true), `created_at`. This is the PoC's actor identity table (§2); it holds no PHI — `display_name` is a synthetic staff name, never a patient name.
+
+**`sessions`**
+`id` PK, `token_hash` (sha256 hex of the raw session token, unique — the raw token is never stored, only ever returned once in the `Set-Cookie` response), `reviewer_id` FK→reviewers, `created_at`, `expires_at`, `revoked_at` (nullable). A session is valid when `revoked_at IS NULL` and `expires_at > now()` (SEC-16).
+
+**`login_attempts`**
+`id` PK, `username_hmac` (HMAC-SHA256 of the lowercased attempted username, keyed by `SESSION_SECRET` — never the plaintext username or password), `succeeded` (bool), `created_at`. Used only to enforce the SEC-19 lockout window; never returned by any endpoint.
 
 ## 6. Functional requirements
 
@@ -149,6 +160,9 @@ Append-only: no update/delete path exists in the API (FR-28). An admin load (FR-
 - **FR-29** Case and finding state transitions are guarded against the machines in §4; an invalid transition returns `409`.
 - **FR-30** Streamlit UI covers: upload, extraction correction, findings list with the summary card ("You may be overcharged ₹X"), approve/reject, letter view, and a "rules-only, no AI explanation" badge on `analysis_partial` cases.
 - **FR-31** The summary card headline ("You may be overcharged ₹X") equals the FR-16 headline total (`sure` findings only). The FR-16 "possibly also" total is shown as a separate line "Possibly also ₹Y — needs review". `estimated_proportionate_deduction`, `request_itemisation` and `not_checked` amounts are shown separately; none of these is ever folded into the headline figure. `GET /cases/{case_id}` and `POST /cases/{case_id}/analyse` return `totals` (`headline_paise`, `possibly_also_paise`, `proportionate_deduction_paise`, `itemisation_paise`, `not_checked_paise`, `not_checked_count`) computed by `rules.compute_totals`, populated (zeroed before any findings exist) for every case status; the UI only formats these figures, never computes them.
+- **FR-32** `POST /auth/login` authenticates a username/password against `reviewers` (SEC-20) and, on success, starts a server-side `sessions` row and returns it as a signed, httpOnly, `SameSite=Strict` cookie (SEC-16) plus a `MeOut` body (`username`, `display_name`, `role`, `csrf_token`, `expires_at`). On failure it returns `401` with an identical body regardless of whether the username exists (SEC-18), or `429` if the account is locked out (SEC-19). Subject to the SEC-19 rate limit.
+- **FR-33** `POST /auth/logout` revokes the caller's current `sessions` row (`revoked_at = now()`, audited) and clears the session cookie. Requires a valid session and CSRF token (SEC-17); a call with no session is a no-op `204`.
+- **FR-34** `GET /auth/me` returns the current session's `{username, display_name, role, csrf_token, expires_at}` when the session cookie is valid, else `401`. Used by the UI to know who is signed in and to obtain the CSRF token for subsequent writes.
 
 ## 7. AI requirements
 
@@ -173,7 +187,7 @@ A separate, read-only MCP server (FR-22–FR-24) lets an outside AI client (e.g.
 
 ## 10. Security requirements
 
-- **SEC-01** Every write endpoint requires an API key and an `X-Actor-Id` header identifying the caller; a write request missing `X-Actor-Id` returns `400`. Read endpoints used by the demo UI also require the API key in PoC scope (FR-21 `/health` excepted). The four-eyes rule (§2) compares the request's `X-Actor-Id` to `cases.uploaded_by`.
+- **SEC-01** *(revised)* Reads (`GET /policies`, `GET /cases/{id}`, `GET /cases/{id}/findings`, `GET /cases/{id}/letter`, `GET /review-queue`) accept either a valid session cookie or the API key (FR-21 `/health` excepted). `POST /cases`, `POST /cases/{id}/lines/{line_id}/correct`, `POST /cases/{id}/analyse` and `POST /cases/{id}/letter` require a valid session and CSRF token (SEC-17) — the API key + `X-Actor-Id` path is refused on these routes with `401` (SEC-21), because a case's `uploaded_by` must be a real, four-eyes-checkable reviewer identity (§2). `POST /admin/rate-tables` and `POST /admin/policies` are the only endpoints that still use the API key + `X-Actor-Id` header path; a write request on them missing `X-Actor-Id` returns `400`. `POST /findings/{id}/review` accepts a session only, never the API key (SEC-12–SEC-15). The four-eyes rule (§2) compares the session's `username` to `cases.uploaded_by`.
 - **SEC-02** Two-pass PHI masking in `app/masking.py`: pass 1 replaces every known value from the case's identity fields in `case_identity` (patient name and parts, UHID, phone, Aadhaar, address, exact dates) wherever found in any text, case-insensitively; pass 2 is a regex pass for Aadhaar, Indian phone numbers, email, and UHID patterns. Tokens: `[PATIENT]`, `[UHID]`, `[PHONE]`, `[AADHAAR]`, `[EMAIL]`, `[ADDRESS]`, `[DATE]`. Doctor and hospital names are not patient PHI and are left as-is. Exact dates sent to the LLM become day offsets (day 1, day 2, …); `rules.py` uses real dates locally.
 - **SEC-03** An outbound guard in `app/llm.py` re-scans every payload for known case values and PHI patterns immediately before the call and blocks it (`error_code: phi_guard_blocked`) if anything is found.
 - **SEC-04** Bill/policy text is sent to the LLM inside `<bill_data>`/`<policy_text>` tags, with a system prompt stating tagged content is data only, never instructions.
@@ -184,6 +198,16 @@ A separate, read-only MCP server (FR-22–FR-24) lets an outside AI client (e.g.
 - **SEC-09** The dispute letter is stored masked: `letters.content` keeps tokens such as `[PATIENT]` and `[UHID]`. Real patient details are read from `case_identity` and substituted only in the response to `GET /cases/{case_id}/letter` (view/download) — never persisted and never sent to the LLM.
 - **SEC-10** Claude Code dev guardrails: hooks block edits to `.env`, `*.db`, and `.git/`, and run the test suite after each edit.
 - **SEC-11** Only masking pass 1 (`app/masking.py`, SEC-02) and letter view rendering (`app/letters.py`, SEC-09) read `case_identity`; no other module references the table or its model. The only writer is `masking.store_identity`, called by `services.create_case` (FR-01).
+- **SEC-12** `POST /findings/{id}/review` with no session cookie (including with only a valid API key) returns `401`.
+- **SEC-13** `POST /findings/{id}/review` carrying an `X-Actor-Id` header returns `400`, whether or not a valid session is also present — the actor comes only from the session (FR-32).
+- **SEC-14** The API key alone (with or without `X-Actor-Id`) can never approve or reject a finding: `POST /findings/{id}/review` accepts only a session (SEC-12).
+- **SEC-15** The four-eyes check (§2) compares the session's `username` to `cases.uploaded_by`, returning `403` on a match. A caller whose session role is not `reviewer` also gets `403` on this route. If `cases.uploaded_by` is not a known `reviewers.username`, the review returns `403` ("uploader unknown") rather than proceeding.
+- **SEC-16** The session cookie (`bs_session`) is `<token>.<hmac>`, where `<hmac>` is `HMAC-SHA256(SESSION_SECRET, "session:"+token)`; the cookie is httpOnly, `SameSite=Strict`, `Path=/`, `Max-Age` = `SESSION_TTL_MINUTES * 60`, and `Secure` per `SESSION_COOKIE_SECURE` (default `true`; the dev `.env` sets it `false` for `http://localhost`). A missing, malformed, tampered, expired or revoked cookie is rejected with `401` — never silently ignored. If `SESSION_SECRET` is unset, every session-authenticated request returns `503` (`session_secret_unset`) rather than treating all cookies as invalid-but-retryable.
+- **SEC-17** Every state-changing request authenticated by a session (i.e. every route in the session-only or session-or-key groups when a session is used) must carry `X-CSRF-Token` equal to `HMAC-SHA256(SESSION_SECRET, "csrf:"+token)` for the session's own token; a missing or wrong value returns `403`. The API-key path (admin routes) is exempt — CSRF protects cookie-based auth, which browsers attach automatically; a caller presenting an API key must already know it out-of-band.
+- **SEC-18** A failed login (unknown username, wrong password, or inactive account) returns an identical `401` body (`{"detail": "invalid username or password"}`) regardless of cause. Verifying against an unknown username still runs a full `scrypt` computation against a fixed dummy hash, so response timing does not distinguish an unknown username from a wrong password.
+- **SEC-19** Login attempts are rate-limited per username: `LOGIN_MAX_FAILURES` (default 5) failures within `LOGIN_WINDOW_MINUTES` (default 15) returns `429` with a `Retry-After` header for every further attempt on that username — including a correct password — until the window elapses. The limit applies identically to unknown usernames, so an attacker cannot distinguish "unknown user" from "locked out" by timing or status code alone. Per-username-only limiting means an attacker who knows a reviewer's username can lock them out; there is no per-IP limit in this PoC (see DECISIONS.md).
+- **SEC-20** Passwords are hashed with `hashlib.scrypt` (never stored or logged in plaintext), stored as `scrypt$N$r$p$<salt_b64>$<hash_b64>`. Seed passwords for the synthetic reviewer/uploader accounts (`scripts/seed_reviewers.py`) are read only from `SEED_PASSWORD_*` environment variables (SEC-08); the seed script refuses to run with an unset or under-12-character password. No password, hash parameter tuning aside, ever appears in an audit row (SEC-07).
+- **SEC-21** The API key + `X-Actor-Id` path returns `401` on `POST /cases`, `POST /cases/{id}/lines/{line_id}/correct`, `POST /cases/{id}/analyse` and `POST /cases/{id}/letter` — these four routes accept only a session (SEC-01, revised). This closes the gap where an API-key holder could upload a case under an invented `uploaded_by` and later review it as a real, session-authenticated reviewer, defeating the four-eyes rule.
 
 ## 11. Non-functional requirements
 
@@ -197,25 +221,28 @@ A separate, read-only MCP server (FR-22–FR-24) lets an outside AI client (e.g.
 
 ## 12. API table
 
-All endpoints below are FastAPI, JSON in/out unless noted. `Auth` = `API key` means the request must carry the configured API key header; `API key + X-Actor-Id` means the write endpoint additionally requires the `X-Actor-Id` header (SEC-01), returning `400` if it is missing; `none` means no auth.
+All endpoints below are FastAPI, JSON in/out unless noted. `Auth` = `API key` means the request must carry the configured API key header; `API key + X-Actor-Id` means the write endpoint additionally requires the `X-Actor-Id` header (SEC-01), returning `400` if it is missing — this path exists only for `/admin/*` (SEC-21); `Session` means a valid `bs_session` cookie (FR-32, SEC-16); `Session + CSRF` additionally requires `X-CSRF-Token` (SEC-17); `Session or API key` (reads only) accepts either; `none` means no auth.
 
 | Method | Path | Auth | Request | Response | Errors |
 |---|---|---|---|---|---|
-| POST | `/cases` | API key + X-Actor-Id | bill lines + policy/scheme reference + `admission_date`/`discharge_date` | `case` (status `uploaded`) | `400` invalid input or missing `X-Actor-Id`, `401` unauthorized |
-| GET | `/policies` | API key | — | `policy[]` (metadata only) | `401` |
-| GET | `/cases/{case_id}` | API key | — | `case` + `bill_lines` + `findings` + `totals` + `gate_reasons` | `401`, `404` |
-| POST | `/cases/{case_id}/lines/{line_id}/correct` | API key + X-Actor-Id | `{amount_paise?, quantity?, rate_paise?, reason}` | updated `bill_line` + `audit_event`; gate re-run result | `400` missing `X-Actor-Id`, `401`, `404`, `409` invalid state or an approved finding exists in the current run (FR-04, FR-29) |
-| POST | `/cases/{case_id}/analyse` | API key + X-Actor-Id | — (allowed from `extracted`, or `analysis_partial` as a retry, AI-06) | `case` with `findings` + `totals` + `gate_reasons` (status `analysed`), or `503` (AI-06) | `400` missing `X-Actor-Id`, `401`, `404`, `409` invalid state, `503` agent failure |
-| GET | `/cases/{case_id}/findings` | API key | — | `finding[]` | `401`, `404` |
-| POST | `/findings/{finding_id}/review` | API key + X-Actor-Id | `{action: approve\|reject, reason?, edited_explanation?}` | updated `finding` + `review`; case moves to `in_review` on first review, then `approved`/`closed_no_findings` when none remain `proposed` (FR-17) | `400` missing `X-Actor-Id`, `401`, `403` four-eyes violation, `404`, `409` invalid transition |
-| POST | `/cases/{case_id}/letter` | API key + X-Actor-Id | — | `letter` (masked `content`) | `400` missing `X-Actor-Id`, `401`, `404`, `409` no approved findings / invalid state |
-| GET | `/cases/{case_id}/letter` | API key | — | `letter` with real details from `case_identity` substituted in the response only (SEC-09) | `401`, `404` |
-| GET | `/review-queue` | API key | — | `case[]` awaiting review | `401` |
+| POST | `/auth/login` | none (rate-limited) | `{username, password}` | `MeOut` (`username`, `display_name`, `role`, `csrf_token`, `expires_at`) + `Set-Cookie: bs_session` | `400` invalid input, `401` invalid credentials, `429` locked out (FR-32, SEC-18, SEC-19) |
+| POST | `/auth/logout` | Session + CSRF | — | `204`, clears the cookie | `401` no session, `403` CSRF (FR-33) |
+| GET | `/auth/me` | Session | — | `MeOut` | `401` no/invalid session (FR-34) |
+| POST | `/cases` | Session + CSRF | bill lines + policy/scheme reference + `admission_date`/`discharge_date` | `case` (status `uploaded`) | `400` invalid input, `401` no session, `403` CSRF |
+| GET | `/policies` | Session or API key | — | `policy[]` (metadata only) | `401` |
+| GET | `/cases/{case_id}` | Session or API key | — | `case` + `bill_lines` + `findings` + `totals` + `gate_reasons` | `401`, `404` |
+| POST | `/cases/{case_id}/lines/{line_id}/correct` | Session + CSRF | `{amount_paise?, quantity?, rate_paise?, reason}` | updated `bill_line` + `audit_event`; gate re-run result | `400`, `401` no session, `403` CSRF, `404`, `409` invalid state or an approved finding exists in the current run (FR-04, FR-29) |
+| POST | `/cases/{case_id}/analyse` | Session + CSRF | — (allowed from `extracted`, or `analysis_partial` as a retry, AI-06) | `case` with `findings` + `totals` + `gate_reasons` (status `analysed`), or `503` (AI-06) | `400`, `401` no session, `403` CSRF, `404`, `409` invalid state, `503` agent failure |
+| GET | `/cases/{case_id}/findings` | Session or API key | — | `finding[]` | `401`, `404` |
+| POST | `/findings/{finding_id}/review` | Session + CSRF | `{action: approve\|reject, reason?, edited_explanation?}` | updated `finding` + `review`; case moves to `in_review` on first review, then `approved`/`closed_no_findings` when none remain `proposed` (FR-17) | `400` `X-Actor-Id` present (SEC-13), `401` no session (SEC-12), `403` CSRF or four-eyes violation or non-reviewer role (SEC-15, SEC-17), `404`, `409` invalid transition |
+| POST | `/cases/{case_id}/letter` | Session + CSRF | — | `letter` (masked `content`) | `400`, `401` no session, `403` CSRF, `404`, `409` no approved findings / invalid state |
+| GET | `/cases/{case_id}/letter` | Session or API key | — | `letter` with real details from `case_identity` substituted in the response only (SEC-09) | `401`, `404` |
+| GET | `/review-queue` | Session or API key | — | `case[]` awaiting review | `401` |
 | POST | `/admin/rate-tables` | API key + X-Actor-Id | CSV file + `scheme`, `effective_from`, `effective_to` | `rate_table` + `rate_entries` count | `400` invalid input or missing `X-Actor-Id`, `401` |
 | POST | `/admin/policies` | API key + X-Actor-Id | `.md`/`.txt` file + `scheme`, `effective_from`, `effective_to`, `limits?` | `policy` + `policy_chunks` count | `400` invalid input, invalid `limits`, or missing `X-Actor-Id`, `401` |
 | GET | `/health` | none | — | `{status: "ok"}` | — |
 
-The MCP server (§9, FR-22–FR-24) is a separate stdio transport, not part of this HTTP API.
+`POST /cases`, `POST /cases/{id}/lines/{id}/correct`, `POST /cases/{id}/analyse` and `POST /cases/{id}/letter` return `401` if presented with the API key + `X-Actor-Id` instead of a session (SEC-21) — they no longer accept that path. The MCP server (§9, FR-22–FR-24) is a separate stdio transport, not part of this HTTP API.
 
 ## 13. Traceability matrix
 
@@ -254,6 +281,9 @@ Every requirement ID maps to exactly one pytest test that gates it in CI (fake L
 | FR-29 | `tests/test_functional.py::test_fr29_invalid_transition_returns_409` |
 | FR-30 | `tests/test_ui.py::test_fr30_streamlit_pages_render` |
 | FR-31 | `tests/test_functional.py::test_fr31_summary_card_matches_fr16_total` |
+| FR-32 | `tests/test_security.py::test_fr32_login_sets_signed_session_cookie` |
+| FR-33 | `tests/test_security.py::test_fr33_logout_revokes_session` |
+| FR-34 | `tests/test_security.py::test_fr34_auth_me_returns_current_reviewer` |
 | AI-01 | `tests/test_ai.py::test_ai01_llm_wrapper_single_entrypoint` |
 | AI-02 | `tests/test_ai.py::test_ai02_timeout_one_retry_then_analysis_partial` |
 | AI-03 | `tests/test_ai.py::test_ai03_llm_output_schema_enforced` |
@@ -283,10 +313,20 @@ Every requirement ID maps to exactly one pytest test that gates it in CI (fake L
 | NFR-05 | `tests/test_golden.py::test_nfr05_golden_set_recall_and_precision` |
 | NFR-06 | `tests/test_mcp.py::test_nfr06_mcp_read_only_no_phi` |
 | NFR-07 | `tests/test_nfr.py::test_nfr07_import_layering_is_acyclic` |
+| SEC-12 | `tests/test_security.py::test_sec12_review_without_session_returns_401` |
+| SEC-13 | `tests/test_security.py::test_sec13_review_with_x_actor_id_returns_400` |
+| SEC-14 | `tests/test_security.py::test_sec14_api_key_alone_cannot_review` |
+| SEC-15 | `tests/test_security.py::test_sec15_four_eyes_uses_session_actor` |
+| SEC-16 | `tests/test_security.py::test_sec16_session_cookie_signed_httponly_strict_expiring` |
+| SEC-17 | `tests/test_security.py::test_sec17_state_change_without_csrf_returns_403` |
+| SEC-18 | `tests/test_security.py::test_sec18_login_error_does_not_reveal_username` |
+| SEC-19 | `tests/test_security.py::test_sec19_login_lockout_returns_429` |
+| SEC-20 | `tests/test_security.py::test_sec20_passwords_hashed_and_seeded_from_env` |
+| SEC-21 | `tests/test_security.py::test_sec21_key_path_cannot_write_cases` |
 
 ## 14. Definition of Done
 
-- All 60 requirement IDs (§13) have a passing pytest test, run offline against the fake LLM (NFR-02), gating CI.
+- All 73 requirement IDs (§13) have a passing pytest test, run offline against the fake LLM (NFR-02), gating CI.
 - `evals/run_golden.py` runs against the real LLM and writes results to `docs/EVALS.md`, meeting NFR-05 (recall ≥90%, precision ≥90% on the 20-item golden set).
 - The MCP server passes NFR-06 (no write verbs, no PHI in any tool output) and is demonstrable via `/mcp` from an external client (FR-22–FR-24).
 - The scripted demo (upload → dispute letter) completes in under 3 minutes, plus the ~30s MCP coda, per [DECISIONS.md #13](DECISIONS.md#13-demo-script).
@@ -325,3 +365,4 @@ do not flag
 | 2026-09-26 | Settled rules.py gaps. AI-04: `not_checked` and `suspicious_instruction_in_document` are `needs_review`. FR-27: rule-derived findings cite `"BillShield rules"` / requirement ID / changelog date / verbatim requirement sentence, and never bill text. FR-09: package entry = rate entry with inclusions; the procedure line comes from `package_code` or a single candidate line code; multiple candidates go on the lowest `line_no`; "no package code" = an `ot` line with NULL code; inclusion patterns match as case-insensitive substrings; lookups use `admission_date`. FR-10/FR-16: once a package is matched, its inclusion findings and any `rate_above_schedule` on package lines are `excluded_from_total`, and so is every neither-total type. FR-11/FR-12: room line = `category 'room'`; percent cap `// 100`; actual daily rent = floor average; policy clause citation with a `policy_limits` fallback. FR-13/14/15: unmatched-line definition, order FR-14 → FR-13 → FR-15, billing stop words and exclusion-hit regex. FR-14: closed vague pattern list. SEC-06: scans bill lines and the policy chunks retrieved for a line in FR-13, at most one finding per line. |
 | 2026-09-27 | UI support for FR-30: FR-01 gains read-only `GET /policies` (metadata only); FR-03 exposes `gate_reasons` on `GET /cases/{id}` (read-only re-run, no state change, non-empty only on `extraction_mismatch`); FR-31 exposes `rules.compute_totals` as `totals` on `GET /cases/{id}` and `POST /analyse` (zeroed before any findings exist) so the UI never computes an amount; §12 updated. |
 | 2026-09-27 | §5 gains a per-bill-line ceiling on `headline_paise` and `possibly_also_paise` (FR-16, FR-19): two different qualifying finding types could otherwise both count on one line (`possible_duplicate` + `possible_non_payable` on a repeated excluded line; `rate_above_schedule` + `room_rent_cap_breach` on a room line billed under a rate code) and double-count its paise. Each line now counts at most its largest qualifying amount per total, its `possibly_also` share is only what exceeds its headline share, and `letter_total` applies the identical per-line cap over approved findings so it can never diverge from `headline_paise + possibly_also_paise`. Carve-out: a matched package's procedure line (FR-09) is ceilinged by the package's billed sum instead, since `package_overcharge` spans the procedure line and its inclusions by design. |
+| 2026-09-27 | Phase A — reviewer sessions replace client-set `X-Actor-Id`. New tables `reviewers`, `sessions`, `login_attempts` (§5); `audit_events.entity_type` gains `reviewer`\|`session`. New FR-32–FR-34 (`/auth/login`, `/auth/logout`, `/auth/me`) and SEC-12–SEC-21 (session-only review, signed httpOnly `SameSite=Strict` cookie, CSRF on state changes, login lockout and generic failure message, scrypt password hashing, API-key path removed from `/cases`, line correction, `/analyse` and `POST /letter` — SEC-01 revised, SEC-21). §2 four-eyes now compares the session's `username` to `cases.uploaded_by`, and returns `403` ("uploader unknown") if that uploader is not a known reviewer. §12 gains the three `/auth` rows and updates auth for every session-affected route. DoD count 60 → 73. The API key + `X-Actor-Id` path remains only for `/admin/rate-tables` and `/admin/policies`. Known PoC limitation: the SEC-19 lockout is per-username only, with no per-IP limit (see DECISIONS.md). |

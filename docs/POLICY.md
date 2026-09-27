@@ -23,7 +23,7 @@ These rules are binding on all code, tests, data, prompts and commits. Each rule
 - The agent is propose-only: no tool can approve, reject, finalize or send (SEC-05). It runs at most `MAX_STEPS = 8` (AI-08) and may finish only via `submit_findings` (AI-10).
 
 ## 4. Human-in-the-loop policy
-- Every write request carries `X-Actor-Id` (SEC-01). The actor who uploaded a case can never approve or reject its findings — enforced by comparing `X-Actor-Id` to `cases.uploaded_by` (four-eyes rule, FR-17).
+- `POST /findings/{id}/review` takes its actor only from a server-side session (FR-32–FR-34); a client-supplied `X-Actor-Id` on that route is rejected (SEC-13), and the API key alone can never review (SEC-14). `POST /cases`, line correction, `/analyse` and `POST /letter` also require a session (SEC-21); only the two `/admin/*` loaders still use the API key + `X-Actor-Id` header (SEC-01, revised). The actor who uploaded a case can never approve or reject its findings — enforced by comparing the session's `username` to `cases.uploaded_by` (four-eyes rule, FR-17, SEC-15).
 - Every finding is approved or rejected by a human; nothing reaches a letter without approval (FR-17, FR-19).
 - Letters are drafts. The system never sends, emails or files anything; a human sends the letter (FR-19).
 
@@ -34,6 +34,7 @@ These rules are binding on all code, tests, data, prompts and commits. Each rule
 ## 6. Secrets policy
 - `.env` is never committed; only `.env.example` with placeholder values is (SEC-08).
 - API keys and credentials are read from the environment only — never hard-coded, logged or placed in prompts.
+- Reviewer/uploader account passwords for the synthetic seed accounts live only in `.env` (`SEED_PASSWORD_*`); they are never committed, logged, or written to an audit row (SEC-20).
 - Dev hooks block edits to `.env`, `*.db` and `.git/`, and run tests after each edit (SEC-10). Do not bypass them.
 
 ## 7. Dependency policy

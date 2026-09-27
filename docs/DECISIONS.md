@@ -112,3 +112,31 @@ Decisions from the pre-spec grilling session on `docs/BRIEF.md`. Each entry: que
 ### 23. Letter total and the cross-total per-line ceiling
 **Decision:** (1) `letter_total` (FR-19) uses the same per-line capping as `compute_totals`, over approved findings only, so with every counted finding approved the letter total always equals `headline_paise + possibly_also_paise` — the UI and the letter can never disagree. (2) Across the two totals, a line's `possibly_also` contribution is `max(0, largest possibly_also amount on the line − that line's headline contribution)`, so `headline + possibly_also` for a line never exceeds its billed amount (e.g. `rate_above_schedule` + `possible_duplicate` on one line counts the line's billed amount at most once). Carve-out: a matched package's procedure line may exceed its own billed amount, because `package_overcharge` spans the procedure line and its inclusion lines (FR-09); its ceiling is the package's billed sum, and FR-09 amounts are left unchanged (clamping them would break FR-09/FR-16/FR-31).
 **Date:** 2026-09-27
+
+---
+
+## Grilling session: Phase A — reviewer sessions replace client-set `X-Actor-Id`
+
+### 24. Password hashing library
+**Decision:** `hashlib.scrypt` (stdlib), not `argon2-cffi`/`bcrypt` (neither installed). Zero new dependency (NFR-01, POLICY §7). Parameters (`N`, `r`, `p`) are stored in the hash string itself (`scrypt$N$r$p$<salt>$<hash>`) so tests can use cheap parameters while production keeps strong ones, without a schema change.
+**Date:** 2026-09-27
+
+### 25. Scope of the API-key + X-Actor-Id path
+**Decision:** Closed immediately, not deferred. `POST /cases`, line correction, `/analyse` and `POST /letter` become session-only (SEC-21); the API key + `X-Actor-Id` header path survives only on `/admin/rate-tables` and `/admin/policies`, which are script/admin-only and never touch the four-eyes rule. This removes the gap where an API-key holder could upload a case under an invented `uploaded_by` and later review it as a real reviewer — closing it now, rather than as a later phase, since the four-eyes rule is otherwise only cosmetic for as long as any actor identity is self-declared.
+**Date:** 2026-09-27
+
+### 26. Four-eyes requires a known uploader identity
+**Decision:** `services.review_finding` now also checks that `cases.uploaded_by` matches an existing `reviewers.username`; if not, the review is refused with `403` ("uploader unknown") rather than allowed to proceed. Without this, a case whose `uploaded_by` is not a real reviewer (e.g. seeded directly, or from before this SPEC change) could be reviewed by anyone, since there is no real uploader identity to compare against.
+**Date:** 2026-09-27
+
+### 27. Login rate-limit scope — known PoC limitation
+**Decision:** SEC-19's lockout (`LOGIN_MAX_FAILURES` per `LOGIN_WINDOW_MINUTES`) is keyed by username only, not by IP or session. This is intentionally simple for the PoC, but it means an attacker who knows (or guesses) a reviewer's username can lock that reviewer out of the demo by repeatedly failing their login, without needing the password. Per-IP or per-connection limiting is out of scope for Phase A and is noted as future work if this moves beyond a PoC.
+**Date:** 2026-09-27
+
+### 28. Session transport and CSRF
+**Decision:** A signed (`HMAC-SHA256`), httpOnly, `SameSite=Strict` cookie (`bs_session`), not a bearer token in a header — the planned React frontend can't safely hold either an API key or a long-lived bearer token in JS-accessible storage, and `SameSite=Strict` already blocks the classic cross-site form-based CSRF vector. A `X-CSRF-Token` header (HMAC of the session token, returned once at login/`/auth/me`) is still required on every state-changing session request, guarding against any subrequest a same-site but attacker-controlled page could still trigger with the cookie attached automatically.
+**Date:** 2026-09-27
+
+### 29. Login failure disclosure and timing
+**Decision:** Every login failure — unknown username, wrong password, inactive account — returns the identical `401` body. An unknown username still runs a full `scrypt` hash against a fixed dummy hash before rejecting, so a timing side-channel can't distinguish "no such user" from "wrong password" (SEC-18).
+**Date:** 2026-09-27

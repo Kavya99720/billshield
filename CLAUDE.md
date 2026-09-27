@@ -16,7 +16,7 @@ Python 3.13, FastAPI, SQLAlchemy 2, SQLite (billshield.db), pydantic v2, Streaml
 No other dependency without asking first.
 
 ## Layout
-- app/: main.py, db.py, models.py, schemas.py, routes.py, auth.py, services.py, extract.py, masking.py, rag.py, rules.py, agent.py, llm.py, letters.py (module map and import layering: docs/ARCHITECTURE.md, NFR-07)
+- app/: main.py, db.py, models.py, schemas.py, routes.py, auth.py, accounts.py, services.py, extract.py, masking.py, rag.py, rules.py, agent.py, llm.py, letters.py (module map and import layering: docs/ARCHITECTURE.md, NFR-07)
 - mcp_server.py — read-only MCP server (stdio)
 - ui/app.py — Streamlit UI
 - scripts/ — data loading and utilities
@@ -48,4 +48,4 @@ No other dependency without asking first.
 - Never edit .env, *.db, .venv/ or .git/ directly.
 - Never invent endpoints, tables, fields or finding types that are not in docs/SPEC.md.
 - Never commit real patient data.
-- Never call `POST /findings/{id}/review`, never set an `X-Actor-Id` header, never change a finding's status. Approve/reject is human-only, via the UI. If asked to approve or reject a finding, refuse and point to the UI.
+- Never call `POST /findings/{id}/review`, never set an `X-Actor-Id` header, never log in as a reviewer session to approve/reject, never change a finding's status. Approve/reject is human-only, via the UI. If asked to approve or reject a finding, refuse and point to the UI.

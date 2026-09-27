@@ -10,7 +10,8 @@
 | `app/db.py` | Engine and session factory, SQLite pragmas (foreign keys on), UTC clock helper | NFR-03 |
 | `app/models.py` | SQLAlchemy 2 tables from SPEC §5 with their CHECKs (integer paise ≥ 0, citation/line CHECK, unique keys including `analysis_run`) | §5, FR-27 |
 | `app/schemas.py` | pydantic v2 request/response models; no `case_identity` field ever appears | §12, FR-24 |
-| `app/auth.py` | API-key check and `X-Actor-Id` dependency (`401` / `400`) | SEC-01 |
+| `app/auth.py` | API-key check for `/admin/*`, and the session/CSRF/four-eyes-role dependencies used by every other write and read route (`401`/`400`/`403`) | SEC-01, SEC-12–SEC-21 |
+| `app/accounts.py` | Reviewer accounts, scrypt password hashing, session issuance/resolution/revocation, signed cookie, CSRF token, login lockout | FR-32–FR-34, SEC-16–SEC-20 |
 | `app/routes.py` | HTTP only: parse, call a service, map domain errors to `400/403/404/409/503` | §12, AI-06 |
 | `app/services.py` | Case and finding state machines and the single transition guard; audit writer; upload; policy listing; line correction (supersede, `analysis_run`++, gate re-run); case detail (with `rules.compute_totals` and `gate_reasons`); analyse orchestration and retry; review with the four-eyes check and the `in_review` → `approved` / `closed_no_findings` transitions; `agent_memory` write; review queue; admin loaders | FR-01, FR-03, FR-04, FR-17, FR-18, FR-20, FR-26, FR-28, FR-29, FR-31, §2 |
 | `app/extract.py` | Bill text (pypdf) → structured lines + `category`; deterministic parser first, LLM fallback through `llm.py` | FR-02 |
@@ -34,6 +35,9 @@ graph TD
     routes --> auth
     routes --> schemas
     routes --> services
+    auth --> accounts
+    accounts --> models
+    accounts --> db
     services --> extract
     services --> agent
     services --> letters
@@ -69,6 +73,7 @@ Rules, checked by `tests/test_nfr.py::test_nfr07_import_layering_is_acyclic` (it
 - The graph above is a DAG, with no cycles.
 - Nothing imports `routes`. `mcp_server`, `scripts/` and `evals/` never import `routes`, and `mcp_server` never imports `services`, so it has no path to a write.
 - `rules`, `rag` and `masking` never import `llm` or `agent`, so deterministic code cannot reach the LLM.
+- `accounts` imports only `models` and `db`; it never imports `llm`, `agent`, `rules`, `rag` or `masking`.
 - `models` imports only `db`. `ui/app.py` imports nothing from `app/`.
 - Only `masking` and `letters` reference the `CaseIdentity` model (SEC-11, `tests/test_security.py::test_sec11_case_identity_readers_only`).
 
