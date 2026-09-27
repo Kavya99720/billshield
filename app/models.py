@@ -56,9 +56,14 @@ CONFIDENCE_LEVELS = ("sure", "needs_review")
 
 FINDING_STATUSES = ("proposed", "approved", "rejected", "superseded")
 
-ENTITY_TYPES = ("case", "bill_line", "finding", "review", "letter", "rate_table", "policy")
+ENTITY_TYPES = (
+    "case", "bill_line", "finding", "review", "letter", "rate_table", "policy",
+    "reviewer", "session",
+)
 
 REVIEW_ACTIONS = ("approve", "reject")
+
+REVIEWER_ROLES = ("uploader", "reviewer", "admin")
 
 
 def _in_list(column: str, values: tuple) -> str:
@@ -361,6 +366,54 @@ class AgentMemory(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)
 
     source_review: Mapped["Review"] = relationship("Review")
+
+
+class Reviewer(Base):
+    """`reviewers` table. The PoC's actor identity (§2, FR-32); holds no PHI —
+    `display_name` is a synthetic staff name, never a patient name. (SEC-20)"""
+
+    __tablename__ = "reviewers"
+    __table_args__ = (
+        UniqueConstraint("username", name="uq_reviewers_username"),
+        CheckConstraint(_in_list("role", REVIEWER_ROLES), name="ck_reviewers_role"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    username: Mapped[str] = mapped_column(String, nullable=False)
+    display_name: Mapped[str] = mapped_column(String, nullable=False)
+    password_hash: Mapped[str] = mapped_column(String, nullable=False)
+    role: Mapped[str] = mapped_column(String, nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)
+
+
+class Session(Base):
+    """`sessions` table. Only `token_hash` is stored — the raw token is returned once,
+    in the `Set-Cookie` response, and never persisted (SEC-16)."""
+
+    __tablename__ = "sessions"
+    __table_args__ = (UniqueConstraint("token_hash", name="uq_sessions_token_hash"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String, nullable=False)
+    reviewer_id: Mapped[int] = mapped_column(ForeignKey("reviewers.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+
+    reviewer: Mapped["Reviewer"] = relationship("Reviewer")
+
+
+class LoginAttempt(Base):
+    """`login_attempts` table. `username_hmac` only — never the plaintext username or
+    password (SEC-19)."""
+
+    __tablename__ = "login_attempts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    username_hmac: Mapped[str] = mapped_column(String, nullable=False)
+    succeeded: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)
 
 
 class AuditEvent(Base):
