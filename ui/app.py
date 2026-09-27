@@ -1,11 +1,18 @@
 """Streamlit reviewer console. Talks to the BillShield API over httpx only; imports
-nothing from app/ (NFR-07). Covers upload, extraction correction, the findings list with
-the FR-31 summary card, approve/reject, letter view, and a review queue (FR-30). Amounts
-are never computed here — they come from the API's `totals` (rules.compute_totals,
-FR-16/FR-31); this module only formats paise as rupees for display.
+nothing from app/ (NFR-07). Covers sign-in, upload, extraction correction, the findings
+list with the FR-31 summary card, approve/reject, letter view, and a review queue
+(FR-30, FR-32). Amounts are never computed here — they come from the API's `totals`
+(rules.compute_totals, FR-16/FR-31); this module only formats paise as rupees for
+display.
+
+The actor comes only from the signed-in reviewer session (SEC-21): there is no free-text
+actor field any more. `SESSION_COOKIE_NAME` mirrors app.accounts.COOKIE_NAME by value —
+duplicated deliberately rather than imported, since this module must not import app/.
 
 Config from the environment (python-dotenv, SEC-08): API_BASE (default
-http://127.0.0.1:8000) and BILLSHIELD_API_KEY.
+http://127.0.0.1:8000). Talking to a plain-http localhost API needs
+SESSION_COOKIE_SECURE=false in the API's own .env — that is a server-side setting, not
+read here.
 """
 from __future__ import annotations
 
@@ -21,7 +28,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 API_BASE = os.environ.get("API_BASE", "http://127.0.0.1:8000")
-API_KEY = os.environ.get("BILLSHIELD_API_KEY", "")
+SESSION_COOKIE_NAME = "bs_session"
 
 TYPE_LABELS = {
     "package_overcharge": "Package overcharge",
@@ -39,8 +46,7 @@ TYPE_LABELS = {
 
 _STATUS_LEAD = {
     400: "Invalid input.",
-    401: "Invalid or missing API key.",
-    403: "Four-eyes rule: you uploaded this case, so a different reviewer must approve or reject its findings.",
+    401: "Not signed in or session expired.",
     404: "Not found.",
     409: "This action isn't allowed in the case's current state.",
     503: "AI explanation unavailable; rules-only findings kept.",
@@ -79,28 +85,39 @@ def _friendly(status: Optional[int], body: object) -> str:
     if isinstance(body, dict):
         detail = str(body.get("detail") or "")
         fields = body.get("fields")
-    lead = _STATUS_LEAD.get(status, f"Request failed (status {status}).")
-    message = lead if not detail else f"{lead} {detail}"
+    if status == 403:
+        # The server's own detail is reviewer-facing here: the four-eyes rule (§2),
+        # a missing/invalid CSRF token (SEC-17), or a non-reviewer role (SEC-15).
+        message = detail or "Not permitted."
+    else:
+        lead = _STATUS_LEAD.get(status, f"Request failed (status {status}).")
+        message = lead if not detail else f"{lead} {detail}"
     if fields:
         message += f" (fields: {', '.join(str(f) for f in fields)})"
     return message
 
 
-def _headers(actor: Optional[str]) -> dict:
-    headers = {"X-API-Key": API_KEY}
-    if actor:
-        headers["X-Actor-Id"] = actor
+def _session_headers(write: bool) -> dict:
+    """Cookie on every call (reads accept a session, SEC-01); X-CSRF-Token added only
+    for state-changing calls (SEC-17). No API key, no X-Actor-Id (SEC-21)."""
+    headers = {}
+    cookie = st.session_state.get("session_cookie")
+    if cookie:
+        headers["Cookie"] = f"{SESSION_COOKIE_NAME}={cookie}"
+    if write:
+        csrf = st.session_state.get("csrf_token")
+        if csrf:
+            headers["X-CSRF-Token"] = csrf
     return headers
 
 
-def api_call(method: str, path: str, *, json_body: Optional[dict] = None, actor: Optional[str] = None) -> dict:
+def api_call(method: str, path: str, *, json_body: Optional[dict] = None) -> dict:
     """A single request to the API. Never raises: returns {ok, status, data | message}.
     Timeout is generous on /analyse (AI-02's 120s + one retry)."""
     timeout = 300.0 if path.endswith("/analyse") else 30.0
+    headers = _session_headers(write=method.upper() != "GET")
     try:
-        response = httpx.request(
-            method, f"{API_BASE}{path}", json=json_body, headers=_headers(actor), timeout=timeout,
-        )
+        response = httpx.request(method, f"{API_BASE}{path}", json=json_body, headers=headers, timeout=timeout)
     except httpx.HTTPError as exc:
         return {"ok": False, "status": None, "message": f"API not reachable at {API_BASE}: {exc}"}
     try:
@@ -112,12 +129,12 @@ def api_call(method: str, path: str, *, json_body: Optional[dict] = None, actor:
     return {"ok": False, "status": response.status_code, "message": _friendly(response.status_code, body), "data": body}
 
 
-def run_action(key: str, method: str, path: str, *, json_body: Optional[dict] = None, actor: Optional[str] = None) -> dict:
+def run_action(key: str, method: str, path: str, *, json_body: Optional[dict] = None) -> dict:
     """Runs a write/read action with the busy flag set for its duration, and stores the
     result in session_state so it survives reruns."""
     st.session_state.busy = True
     with st.spinner("Working..."):
-        result = api_call(method, path, json_body=json_body, actor=actor)
+        result = api_call(method, path, json_body=json_body)
     st.session_state.busy = False
     st.session_state.results[key] = result
     return result
@@ -141,11 +158,73 @@ def _case_detail_or_none(detail: object) -> Optional[dict]:
     return detail
 
 
+# ---------------------------------------------------------------- sign-in (FR-32, FR-33)
+
+
+def signed_in() -> bool:
+    return bool(st.session_state.get("session_cookie"))
+
+
+def _login(username: str, password: str) -> None:
+    """POST /auth/login directly (not via api_call/run_action) so the session cookie
+    from the response can be captured — no header is sent on this call (FR-32)."""
+    st.session_state.busy = True
+    with st.spinner("Signing in..."):
+        try:
+            response = httpx.request(
+                "POST", f"{API_BASE}/auth/login", json={"username": username, "password": password}, timeout=30.0,
+            )
+        except httpx.HTTPError as exc:
+            result = {"ok": False, "message": f"API not reachable at {API_BASE}: {exc}"}
+        else:
+            try:
+                body = response.json() if response.content else None
+            except ValueError:
+                body = None
+            if response.status_code == 200 and isinstance(body, dict):
+                cookie = response.cookies.get(SESSION_COOKIE_NAME)
+                if cookie:
+                    st.session_state.session_cookie = cookie
+                    st.session_state.csrf_token = body.get("csrf_token")
+                    st.session_state.username = body.get("username")
+                    st.session_state.display_name = body.get("display_name")
+                    st.session_state.role = body.get("role")
+                result = {"ok": True, "status": response.status_code, "data": body}
+            else:
+                result = {"ok": False, "status": response.status_code, "message": _friendly(response.status_code, body)}
+    st.session_state.busy = False
+    st.session_state.results["login"] = result
+
+
+def _logout() -> None:
+    run_action("logout", "POST", "/auth/logout")
+    for key in ("session_cookie", "csrf_token", "username", "display_name", "role"):
+        st.session_state.pop(key, None)
+    st.session_state.results.pop("login", None)
+
+
+def _login_form() -> None:
+    st.title("BillShield")
+    st.subheader("Sign in")
+    username = st.text_input("Username", key="login_username")
+    password = st.text_input("Password", type="password", key="login_password")
+    if st.button("Sign in", key="login_btn", disabled=busy()):
+        if not username.strip() or not password:
+            st.warning("Enter a username and password.")
+        else:
+            _login(username.strip(), password)
+            if signed_in():
+                st.rerun()  # so the tabs render immediately, in this same interaction
+
+    result = st.session_state.results.get("login")
+    if result is not None and not result["ok"]:
+        st.error(result["message"])
+
+
 # ---------------------------------------------------------------- state
 
 
 def _init_state() -> None:
-    st.session_state.setdefault("actor", "")
     st.session_state.setdefault("busy", False)
     st.session_state.setdefault("results", {})
     st.session_state.setdefault("known_case_ids", [])
@@ -182,27 +261,23 @@ def _tab_upload() -> None:
     upload_file = st.file_uploader("Bill file (.json or .pdf)", type=["json", "pdf"], key="upload_file")
 
     if st.button("Upload", key="upload_btn", disabled=busy() or upload_file is None):
-        actor = st.session_state.actor
-        if not actor.strip():
-            st.warning("Enter who you're signed in as in the sidebar before uploading.")
+        body: dict = {"policy_id": policy_id}
+        raw = upload_file.getvalue()
+        if upload_file.name.lower().endswith(".pdf"):
+            body["pdf_base64"] = base64.b64encode(raw).decode("ascii")
         else:
-            body: dict = {"policy_id": policy_id}
-            raw = upload_file.getvalue()
-            if upload_file.name.lower().endswith(".pdf"):
-                body["pdf_base64"] = base64.b64encode(raw).decode("ascii")
-            else:
-                try:
-                    body["bill"] = json.loads(raw.decode("utf-8"))
-                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                    st.error(f"Could not parse the bill JSON: {exc}")
-                    body = None
-            if body is not None:
-                result = run_action("upload", "POST", "/cases", json_body=body, actor=actor)
-                # POST /cases returns CaseOut directly (app/schemas.py) — not wrapped.
-                case = result.get("data") if result["ok"] else None
-                if isinstance(case, dict) and "id" in case:
-                    st.session_state.known_case_ids.append(case["id"])
-                    st.session_state.case_id = case["id"]
+            try:
+                body["bill"] = json.loads(raw.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                st.error(f"Could not parse the bill JSON: {exc}")
+                body = None
+        if body is not None:
+            result = run_action("upload", "POST", "/cases", json_body=body)
+            # POST /cases returns CaseOut directly (app/schemas.py) — not wrapped.
+            case = result.get("data") if result["ok"] else None
+            if isinstance(case, dict) and "id" in case:
+                st.session_state.known_case_ids.append(case["id"])
+                st.session_state.case_id = case["id"]
 
     result = st.session_state.results.get("upload")
     if result is not None:
@@ -251,10 +326,7 @@ def _correction_form(case_id: int) -> None:
     reason = st.text_input("Reason (required)", key="corr_reason")
 
     if st.button("Submit correction", key="corr_submit", disabled=busy()):
-        actor = st.session_state.actor
-        if not actor.strip():
-            st.warning("Enter who you're signed in as in the sidebar first.")
-        elif not reason.strip():
+        if not reason.strip():
             st.warning("A reason is required.")
         else:
             body = {"reason": reason}
@@ -264,10 +336,7 @@ def _correction_form(case_id: int) -> None:
                 body["quantity"] = int(quantity)
             if rate != -1:
                 body["rate_paise"] = int(rate)
-            run_action(
-                "correction", "POST", f"/cases/{case_id}/lines/{selected_line.get('id')}/correct",
-                json_body=body, actor=actor,
-            )
+            run_action("correction", "POST", f"/cases/{case_id}/lines/{selected_line.get('id')}/correct", json_body=body)
 
     corr_result = st.session_state.results.get("correction")
     if corr_result is not None:
@@ -337,19 +406,15 @@ def _tab_findings() -> None:
         if status == "analysis_partial":
             st.warning("rules-only, no AI explanation")
         if st.button(label, key="analyse_btn", disabled=busy()):
-            actor = st.session_state.actor
-            if not actor.strip():
-                st.warning("Enter who you're signed in as in the sidebar first.")
-            else:
-                analyse_result = run_action("analyse", "POST", f"/cases/{case_id}/analyse", actor=actor)
-                if analyse_result["ok"]:
-                    refreshed = _case_detail_or_none(analyse_result.get("data"))
-                    if refreshed is not None:
-                        detail = refreshed
-                        case = detail["case"]
-                        status = case.get("status")
-                elif analyse_result["status"] == 503:
-                    st.error(analyse_result["message"])
+            analyse_result = run_action("analyse", "POST", f"/cases/{case_id}/analyse")
+            if analyse_result["ok"]:
+                refreshed = _case_detail_or_none(analyse_result.get("data"))
+                if refreshed is not None:
+                    detail = refreshed
+                    case = detail["case"]
+                    status = case.get("status")
+            elif analyse_result["status"] == 503:
+                st.error(analyse_result["message"])
 
     analyse_result = st.session_state.results.get("analyse")
     if analyse_result is not None and not analyse_result["ok"] and analyse_result["status"] == 503:
@@ -415,25 +480,18 @@ def _tab_review() -> None:
 
         col1, col2 = st.columns(2)
         if col1.button("Approve", key=f"approve_{finding_id}", disabled=busy()):
-            actor = st.session_state.actor
-            if not actor.strip():
-                st.warning("Enter who you're signed in as in the sidebar first.")
-            else:
-                body = {"action": "approve"}
-                if edited.strip():
-                    body["edited_explanation"] = edited
-                run_action(f"review_{finding_id}", "POST", f"/findings/{finding_id}/review", json_body=body, actor=actor)
+            body = {"action": "approve"}
+            if edited.strip():
+                body["edited_explanation"] = edited
+            run_action(f"review_{finding_id}", "POST", f"/findings/{finding_id}/review", json_body=body)
         if col2.button("Reject", key=f"reject_{finding_id}", disabled=busy()):
-            actor = st.session_state.actor
-            if not actor.strip():
-                st.warning("Enter who you're signed in as in the sidebar first.")
-            elif not reason.strip():
+            if not reason.strip():
                 st.warning("A reason is required to reject.")
             else:
                 body = {"action": "reject", "reason": reason}
                 if edited.strip():
                     body["edited_explanation"] = edited
-                run_action(f"review_{finding_id}", "POST", f"/findings/{finding_id}/review", json_body=body, actor=actor)
+                run_action(f"review_{finding_id}", "POST", f"/findings/{finding_id}/review", json_body=body)
 
         review_result = st.session_state.results.get(f"review_{finding_id}")
         if review_result is not None:
@@ -457,11 +515,7 @@ def _tab_letter() -> None:
     st.info("Draft only — BillShield never sends this letter; you send it yourself.")
     col1, col2 = st.columns(2)
     if col1.button("Generate letter", key="letter_generate", disabled=busy()):
-        actor = st.session_state.actor
-        if not actor.strip():
-            st.warning("Enter who you're signed in as in the sidebar first.")
-        else:
-            run_action("letter_generate", "POST", f"/cases/{case_id}/letter", actor=actor)
+        run_action("letter_generate", "POST", f"/cases/{case_id}/letter")
     if col2.button("View letter", key="letter_view", disabled=busy()):
         run_action("letter_view", "GET", f"/cases/{case_id}/letter")
 
@@ -497,8 +551,15 @@ def main() -> None:
     st.set_page_config(page_title="BillShield", layout="wide")
     _init_state()
 
+    if not signed_in():
+        _login_form()
+        return
+
     with st.sidebar:
-        st.text_input("Signed in as", key="actor")
+        st.write(f"Signed in as **{st.session_state.get('display_name')}** ({st.session_state.get('role')})")
+        if st.button("Sign out", key="logout_btn", disabled=busy()):
+            _logout()
+            st.rerun()
 
     st.title("BillShield")
     tab_upload, tab_findings, tab_review, tab_letter, tab_queue = st.tabs(

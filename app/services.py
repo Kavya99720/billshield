@@ -400,12 +400,12 @@ def review_finding(
     if uploader is None:
         write_audit(db, "case", case.id, "four_eyes_denied", actor_id, None, {"finding_id": finding.id})
         db.commit()
-        raise Forbidden("uploader unknown")
+        raise Forbidden("Four-eyes rule: uploader unknown")
 
     if actor_id == case.uploaded_by:
         write_audit(db, "case", case.id, "four_eyes_denied", actor_id, None, {"finding_id": finding.id})
         db.commit()
-        raise Forbidden("the case uploader cannot review its own findings")
+        raise Forbidden("Four-eyes rule: the case uploader cannot review its own findings")
 
     if action not in ("approve", "reject"):
         raise BadRequest("action must be approve or reject")

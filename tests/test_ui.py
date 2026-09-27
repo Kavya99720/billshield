@@ -13,7 +13,7 @@ from streamlit.testing.v1 import AppTest
 
 from app import rules
 from app.letters import format_rupees
-from conftest import API_KEY
+from conftest import API_KEY, make_account
 from scripts.seed_samples import seed
 
 APP_PATH = Path(__file__).resolve().parent.parent / "ui" / "app.py"
@@ -56,9 +56,13 @@ class _AutoSubmitProvider:
 def ui_env(monkeypatch, db_engine, db_session, api):
     """Wires the Streamlit script's httpx.request calls to the real FastAPI app (via the
     `api` TestClient fixture, which already has the API key + fake-LLM backoff configured,
-    NFR-02) and seeds the reference data it needs (rate tables, policies)."""
+    NFR-02) and seeds the reference data it needs (rate tables, policies). Also seeds a
+    "uploader-1" account with role reviewer — the same person both uploads a case and
+    later tries to review it, so the four-eyes rule (§2) is the one that denies them,
+    not the SEC-15 role check."""
     seed(db_session)
     monkeypatch.setenv("BILLSHIELD_API_KEY", API_KEY)
+    _reviewer, password = make_account(db_session, "uploader-1", role="reviewer")
 
     def fake_request(method, url, *, json=None, headers=None, timeout=None, **kwargs):
         parsed = httpx.URL(url)
@@ -70,17 +74,23 @@ def ui_env(monkeypatch, db_engine, db_session, api):
     monkeypatch.setattr(httpx, "request", fake_request)
 
     at = AppTest.from_file(str(APP_PATH), default_timeout=60)
-    at.session_state["actor"] = "uploader-1"
-    return at, api, db_engine
+    return at, api, db_engine, password
 
 
 def test_fr30_streamlit_pages_render(ui_env):
     """All FR-30 tabs render with no exception, offline, against the real API (NFR-02):
     an upload-to-findings flow shows the FR-31 summary card matching rules.compute_totals,
     and a 403 (four-eyes) renders as a friendly message rather than a traceback."""
-    at, api, db_engine = ui_env
+    at, api, db_engine, password = ui_env
 
     at.run()
+    assert not at.exception
+    assert at.tabs == []  # not signed in yet: only the login form (FR-32)
+
+    # --- Sign in (FR-32) ---
+    at.text_input(key="login_username").set_value("uploader-1")
+    at.text_input(key="login_password").set_value(password)
+    at.button(key="login_btn").click().run()
     assert not at.exception
     labels = [tab.label for tab in at.tabs]
     assert labels == ["Upload", "Findings", "Review", "Letter", "Review queue"]
