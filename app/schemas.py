@@ -206,12 +206,26 @@ class LetterOut(_OrmBase):
         return _parse_json_field(value)
 
 
+class TotalsOut(_Base):
+    """rules.compute_totals, current analysis_run only; zeroed before any findings exist
+    (FR-16, FR-31)."""
+
+    headline_paise: int
+    possibly_also_paise: int
+    proportionate_deduction_paise: int
+    itemisation_paise: int
+    not_checked_paise: int
+    not_checked_count: int
+
+
 class CaseDetailOut(_Base):
-    """GET /cases/{id}. (§12)"""
+    """GET /cases/{id}, POST /cases/{id}/analyse. (§12, FR-31)"""
 
     case: CaseOut
     bill_lines: list[BillLineOut]
     findings: list[FindingOut]
+    totals: TotalsOut
+    gate_reasons: list[str] = Field(default_factory=list)
 
 
 class CorrectionOut(_Base):

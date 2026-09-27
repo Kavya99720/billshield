@@ -453,17 +453,30 @@ def review_finding(
 # ---------------------------------------------------------------- read helpers (§12)
 
 
-def get_case_detail(db: Session, case_id: int) -> tuple[Case, list[BillLine], list[Finding]]:
-    """A case with its bill lines (line_no order) and current-run findings only (§5)."""
+def get_case_detail(
+    db: Session, case_id: int,
+) -> tuple[Case, list[BillLine], list[Finding], rules.Totals, list[str]]:
+    """A case with its bill lines (line_no order), current-run findings only (§5),
+    FR-16/FR-31 totals (rules.compute_totals; zeroed before any findings exist), and
+    FR-03 gate_reasons: the current gate result's reasons, read-only and non-empty only
+    while the case's current status is extraction_mismatch (FR-03, FR-31)."""
     case = _get_case(db, case_id)
     lines = sorted(case.bill_lines, key=lambda l: l.line_no)
-    return case, lines, rules.current_findings(db, case.id)
+    findings = rules.current_findings(db, case.id)
+    totals = rules.compute_totals(db, case.id)
+    gate_reasons = rules.extraction_gate(db, case.id).reasons if case.status == "extraction_mismatch" else []
+    return case, lines, findings, totals, gate_reasons
 
 
 def list_findings(db: Session, case_id: int) -> list[Finding]:
     """A case's findings, current analysis_run only (§5)."""
     _get_case(db, case_id)  # NotFound if the case doesn't exist
     return rules.current_findings(db, case_id)
+
+
+def list_policies(db: Session) -> list[Policy]:
+    """Policy metadata for the upload picker, ordered by id (FR-01)."""
+    return list(db.scalars(select(Policy).order_by(Policy.id)))
 
 
 def view_letter(db: Session, case_id: int) -> tuple[Letter, str]:

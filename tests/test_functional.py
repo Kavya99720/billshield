@@ -503,6 +503,59 @@ def test_fr16_overcharge_total_no_double_counting(db_session):
     assert totals.possibly_also_paise == 20_000
 
 
+def test_fr31_summary_card_matches_fr16_total(db_session, api):
+    """GET /cases/{id} and POST /analyse expose rules.compute_totals as `totals`, so the
+    summary card headline equals the FR-16 headline total, with the "possibly also" and
+    the deduction/itemisation/not_checked amounts shown separately, never folded in.
+    Before any findings exist, totals is populated but zeroed. (FR-31)"""
+    make_rate_table(db_session, scheme="PRIVATE", entries=[{"code": "PROC1", "amount_paise": 100_000}])
+    policy = make_policy(db_session, scheme="PRIVATE")
+
+    fresh = svc_case(db_session, policy, [line("Consultation", 100_000, code="PROC1")])
+    r = api.get(f"/cases/{fresh.id}", headers=api_headers())
+    zero_totals = r.json()["totals"]
+    assert zero_totals == {
+        "headline_paise": 0, "possibly_also_paise": 0, "proportionate_deduction_paise": 0,
+        "itemisation_paise": 0, "not_checked_paise": 0, "not_checked_count": 0,
+    }
+
+    case = svc_case(
+        db_session, policy,
+        [
+            line("Consultation", 150_000, code="PROC1"),
+            line("Misc charges", 20_000),
+            line("Unrecognised device fee", 30_000),
+        ],
+    )
+    forced_fail = FakeProvider()
+    forced_fail.time_out()
+    forced_fail.time_out()
+    api.app.state.provider = forced_fail
+    r_partial = api.post(f"/cases/{case.id}/analyse", headers=api_headers("uploader-1"))
+    assert r_partial.status_code == 503  # AI-06: rules findings already computed and committed
+
+    finding_ids = [f["id"] for f in api.get(f"/cases/{case.id}", headers=api_headers()).json()["findings"]]
+    ok = FakeProvider()
+    queue_steps(ok, recall_step(), submit_step(finding_ids))
+    api.app.state.provider = ok
+    r_analyse = api.post(f"/cases/{case.id}/analyse", headers=api_headers("uploader-1"))
+    assert r_analyse.status_code == 200
+    expected = compute_totals(db_session, case.id)
+    assert r_analyse.json()["totals"]["headline_paise"] == expected.headline_paise > 0
+
+    r = api.get(f"/cases/{case.id}", headers=api_headers())
+    assert r.status_code == 200
+    body_totals = r.json()["totals"]
+    assert body_totals == {
+        "headline_paise": expected.headline_paise,
+        "possibly_also_paise": expected.possibly_also_paise,
+        "proportionate_deduction_paise": expected.proportionate_deduction_paise,
+        "itemisation_paise": expected.itemisation_paise,
+        "not_checked_paise": expected.not_checked_paise,
+        "not_checked_count": expected.not_checked_count,
+    }
+
+
 def test_fr25_rate_above_schedule_amount(db_session):
     table = make_rate_table(
         db_session,
@@ -712,10 +765,11 @@ def test_fr02_extracts_structured_lines():
     assert check_arithmetic(fallback_bill.lines, fallback_bill.header.bill_total_paise).passed
 
 
-def test_fr01_upload_creates_case(db_session):
+def test_fr01_upload_creates_case(db_session, api):
     """create_case stores the case (status uploaded, then the gate runs in the same call),
     its bill lines and its identity, with an audit event for the create. A gate mismatch
-    ends extraction_mismatch, with no findings run. (FR-01)"""
+    ends extraction_mismatch, with no findings run. The policies a case can be attached to
+    are listed by GET /policies (metadata only). (FR-01)"""
     policy = make_policy(db_session)
     case = svc_case(
         db_session, policy,
@@ -759,6 +813,41 @@ def test_fr01_upload_creates_case(db_session):
         services.create_case(db_session, bad_bill, policy.id, "uploader-1")
     with pytest.raises(services.BadRequest):  # unknown policy_id
         services.create_case(db_session, bad_bill, 999_999, "uploader-1")
+
+    r = api.get("/policies", headers=api_headers())
+    assert r.status_code == 200
+    listed = r.json()
+    assert any(p["id"] == policy.id and p["scheme"] == "PRIVATE" for p in listed)
+    assert "case_identity" not in listed[0] and "patient_name" not in listed[0]  # FR-24
+
+    assert api.get("/policies").status_code == 401  # no API key
+
+
+def test_fr03_extraction_gate_blocks_mismatch(db_session, api):
+    """The extraction gate (sum of lines == bill total within 100 paise, and every line's
+    quantity x rate == amount) runs before any matching or findings. On failure the case
+    is extraction_mismatch and GET /cases/{id} carries the failure reasons (gate_reasons);
+    on success gate_reasons is empty and the case reaches extracted with no findings run
+    until analyse. (FR-03)"""
+    policy = make_policy(db_session)
+
+    ok_case = svc_case(db_session, policy, [line("X-ray chest", 50_000), line("CBC", 30_000, quantity=2)])
+    assert ok_case.status == "extracted"
+    r = api.get(f"/cases/{ok_case.id}", headers=api_headers())
+    assert r.status_code == 200
+    body = r.json()
+    assert body["case"]["status"] == "extracted"
+    assert body["gate_reasons"] == []
+    assert body["findings"] == []  # no matching/findings run by the gate itself
+
+    mismatch = svc_case(db_session, policy, [line("X-ray chest", 50_000, amount_paise=60_000)])
+    assert mismatch.status == "extraction_mismatch"
+    r = api.get(f"/cases/{mismatch.id}", headers=api_headers())
+    assert r.status_code == 200
+    body = r.json()
+    assert body["case"]["status"] == "extraction_mismatch"
+    assert body["gate_reasons"] == ["line 1: quantity x rate != amount (1 x 50000 != 60000)"]
+    assert body["findings"] == []
 
 
 def test_fr04_correction_logs_audit_event(db_session):

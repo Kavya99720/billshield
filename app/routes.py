@@ -25,6 +25,7 @@ from app.schemas import (
     LetterOut,
     LineCorrection,
     PolicyLoadOut,
+    PolicyOut,
     PolicyUpload,
     RateTableLoadOut,
     RateTableUpload,
@@ -63,10 +64,19 @@ def upload_case(
     )
 
 
+@router.get("/policies", response_model=list[PolicyOut])
+def list_policies(db: Session = Depends(get_session)) -> object:
+    """FR-01: policy metadata for the upload picker."""
+    return services.list_policies(db)
+
+
 @router.get("/cases/{case_id}", response_model=CaseDetailOut)
 def get_case(case_id: int, db: Session = Depends(get_session)) -> object:
-    case, lines, findings = services.get_case_detail(db, case_id)
-    return {"case": case, "bill_lines": lines, "findings": findings}
+    case, lines, findings, totals, gate_reasons = services.get_case_detail(db, case_id)
+    return {
+        "case": case, "bill_lines": lines, "findings": findings,
+        "totals": totals, "gate_reasons": gate_reasons,
+    }
 
 
 @router.post("/cases/{case_id}/lines/{line_id}/correct", response_model=CorrectionOut)
@@ -95,8 +105,11 @@ def analyse(
 ) -> object:
     """AI-02, AI-06."""
     case = services.analyse(db, case_id, actor, provider=provider)
-    _, lines, findings = services.get_case_detail(db, case.id)
-    return {"case": case, "bill_lines": lines, "findings": findings}
+    _, lines, findings, totals, gate_reasons = services.get_case_detail(db, case.id)
+    return {
+        "case": case, "bill_lines": lines, "findings": findings,
+        "totals": totals, "gate_reasons": gate_reasons,
+    }
 
 
 @router.get("/cases/{case_id}/findings", response_model=list[FindingOut])
