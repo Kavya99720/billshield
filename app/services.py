@@ -13,6 +13,8 @@ explanations or identity (SEC-07, POLICY §5).
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import csv
 import io
 import json
@@ -24,10 +26,10 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import letters, rules
+from app import extract, letters, rules
 from app.agent import AgentError, run_agent
 from app.db import utc_now
-from app.extract import ExtractedBill
+from app.extract import ExtractedBill, ExtractionError
 from app.llm import Provider
 from app.masking import load_identity, mask_text, store_identity
 from app.models import (
@@ -249,12 +251,39 @@ def create_case(db: Session, bill: ExtractedBill, policy_id: int, actor_id: str)
     return case
 
 
+def upload_case(
+    db: Session,
+    policy_id: int,
+    actor_id: str,
+    bill_json: Optional[dict] = None,
+    pdf_base64: Optional[str] = None,
+    provider: Optional[Provider] = None,
+) -> Case:
+    """HTTP-facing wrapper around create_case: decodes the upload (a structured JSON bill
+    or a base64-encoded text PDF) and extracts it before storing the case. Exactly one of
+    `bill_json`/`pdf_base64` is expected — the routes-layer schema already enforces that.
+    (FR-01, FR-02)"""
+    try:
+        if pdf_base64 is not None:
+            try:
+                pdf_bytes = base64.b64decode(pdf_base64, validate=True)
+            except (binascii.Error, ValueError):
+                raise BadRequest("pdf_base64 is not valid base64") from None
+            bill = extract.extract_pdf(pdf_bytes, provider=provider)
+        else:
+            bill = extract.extract_json(bill_json or {})
+    except ExtractionError as exc:
+        raise BadRequest(exc.error_code) from exc
+
+    return create_case(db, bill, policy_id, actor_id)
+
+
 # ---------------------------------------------------------------- FR-04 line correction
 
 
 def correct_line(
     db: Session, case_id: int, line_id: int, changes: dict, reason: str, actor_id: str
-) -> tuple[BillLine, rules.GateResult]:
+) -> tuple[BillLine, rules.GateResult, AuditEvent]:
     """Correct a bill line, re-running the gate. Supersedes proposed findings and starts a
     new analysis_run when correcting after analysis, while no finding is approved. (FR-04)"""
     case = _get_case(db, case_id)
@@ -290,7 +319,7 @@ def correct_line(
     line.corrected = True
     line.corrected_at = utc_now()
     db.flush()
-    write_audit(
+    correction_audit = write_audit(
         db, "bill_line", line.id, "correct", actor_id, old_values,
         {**changes, "reason": _mask(db, case.id, reason)},
     )
@@ -306,7 +335,8 @@ def correct_line(
     gate_result = _run_gate(db, case, actor_id)
     db.commit()
     db.refresh(line)
-    return line, gate_result
+    db.refresh(correction_audit)
+    return line, gate_result, correction_audit
 
 
 # ---------------------------------------------------------------- AI-02/AI-06 analyse + retry
@@ -418,6 +448,34 @@ def review_finding(
     db.refresh(finding)
     db.refresh(review)
     return finding, review
+
+
+# ---------------------------------------------------------------- read helpers (§12)
+
+
+def get_case_detail(db: Session, case_id: int) -> tuple[Case, list[BillLine], list[Finding]]:
+    """A case with its bill lines (line_no order) and current-run findings only (§5)."""
+    case = _get_case(db, case_id)
+    lines = sorted(case.bill_lines, key=lambda l: l.line_no)
+    return case, lines, rules.current_findings(db, case.id)
+
+
+def list_findings(db: Session, case_id: int) -> list[Finding]:
+    """A case's findings, current analysis_run only (§5)."""
+    _get_case(db, case_id)  # NotFound if the case doesn't exist
+    return rules.current_findings(db, case_id)
+
+
+def view_letter(db: Session, case_id: int) -> tuple[Letter, str]:
+    """The case's letter with real identity details substituted for the view response
+    only — never persisted, never sent to the LLM (SEC-09). This module still never
+    names CaseIdentity; letters.render_for_view is the reader (SEC-11)."""
+    _get_case(db, case_id)  # NotFound if the case doesn't exist
+    stmt = select(Letter).where(Letter.case_id == case_id).order_by(Letter.id.desc())
+    letter = db.scalars(stmt).first()
+    if letter is None:
+        raise NotFound(f"case {case_id} has no letter")
+    return letter, letters.render_for_view(db, letter)
 
 
 # ---------------------------------------------------------------- FR-19 letter

@@ -14,6 +14,7 @@ from app.llm import (
 )
 from app.models import CaseIdentity, Finding
 from app.rules import current_findings, run_all_rules
+from conftest import api_headers
 from factories import (
     line,
     make_case,
@@ -234,3 +235,55 @@ def test_ai05_llm_never_writes_amount(db_session):
     db_session.rollback()
     after = {f.id: f.amount_paise for f in db_session.query(Finding).filter(Finding.id.in_(list(before))).all()}
     assert after == before
+
+
+def test_ai06_agent_failure_response_shape(db_session, api):
+    """Agent failure returns 503 with exactly {detail, case_id}, no bill text in detail;
+    the case sits in analysis_partial holding the already-committed rules findings; a
+    retry with a working script succeeds to analysed; and analysing again is refused
+    (409). (AI-06)"""
+    make_rate_table(db_session, scheme="PRIVATE", entries=[{"code": "PROC1", "amount_paise": 100_000}])
+    policy = make_policy(db_session, scheme="PRIVATE")
+
+    bill = {
+        "header": {
+            "scheme": "PRIVATE", "admission_date": "2026-06-01", "discharge_date": "2026-06-03",
+            "bill_total_paise": 150_000, "package_code": None,
+        },
+        "lines": [
+            {
+                "line_no": 1, "description": "Consultation", "code": "PROC1", "quantity": 1,
+                "rate_paise": 150_000, "amount_paise": 150_000, "service_date": "2026-06-01",
+                "section": None,
+            },
+        ],
+    }
+    r = api.post("/cases", headers=api_headers("uploader-1"), json={"policy_id": policy.id, "bill": bill})
+    assert r.status_code == 201
+    case_id = r.json()["id"]
+
+    failing = FakeProvider()
+    failing.time_out()
+    failing.time_out()
+    api.app.state.provider = failing
+    r = api.post(f"/cases/{case_id}/analyse", headers=api_headers("uploader-1"))
+    assert r.status_code == 503
+    body = r.json()
+    assert set(body) == {"detail", "case_id"}
+    assert body["case_id"] == case_id
+    assert "consultation" not in body["detail"].lower()
+
+    r = api.get(f"/cases/{case_id}", headers=api_headers())
+    assert r.json()["case"]["status"] == "analysis_partial"
+    findings = r.json()["findings"]
+    assert len(findings) == 1  # rules findings kept, committed before the agent step
+
+    fake = FakeProvider()
+    queue_steps(fake, recall_step(), submit_step([f["id"] for f in findings]))
+    api.app.state.provider = fake
+    r = api.post(f"/cases/{case_id}/analyse", headers=api_headers("uploader-1"))
+    assert r.status_code == 200
+    assert r.json()["case"]["status"] == "analysed"
+
+    r = api.post(f"/cases/{case_id}/analyse", headers=api_headers("uploader-1"))
+    assert r.status_code == 409

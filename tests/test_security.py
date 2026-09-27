@@ -14,6 +14,7 @@ from app.llm import DATA_ONLY_RULE, PHI_GUARD_BLOCKED, FakeProvider, LLMError, c
 from app.masking import dates_to_day_offsets, load_identity, mask_text, scan
 from app.models import Case, CaseIdentity, Finding, Letter
 from app.rules import INJECTION_PATTERNS, run_all_rules
+from conftest import api_headers
 from factories import line, line_id, make_case, make_policy, make_rate_table, of_type, queue_steps
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -398,3 +399,49 @@ def test_sec11_case_identity_readers_only():
     }
     assert set(module_level_imports) <= {"app.masking", "app.letters"}
     assert attr_accesses == []
+
+
+def test_sec01_write_requires_api_key(api):
+    """Every §12 write endpoint requires the API key (401 if missing/wrong); with a valid
+    key, a missing/blank X-Actor-Id is 400; with neither header, the key check fires
+    first (401). Read endpoints require the key too. Invalid input is 400 and never
+    echoes the submitted text back. (SEC-01)"""
+    write_endpoints = [
+        ("post", "/cases", {"policy_id": 1, "bill": {}}),
+        ("post", "/cases/1/lines/1/correct", {"reason": "x"}),
+        ("post", "/cases/1/analyse", None),
+        ("post", "/findings/1/review", {"action": "approve"}),
+        ("post", "/cases/1/letter", None),
+        (
+            "post", "/admin/rate-tables",
+            {
+                "csv_text": "code,name,amount_paise\nX,Y,1\n", "scheme": "PRIVATE",
+                "source_file": "x.csv", "effective_from": "2026-01-01",
+            },
+        ),
+        (
+            "post", "/admin/policies",
+            {"text": "# x", "scheme": "PRIVATE", "source_file": "x.md", "effective_from": "2026-01-01"},
+        ),
+    ]
+
+    for method, path, body in write_endpoints:
+        call = getattr(api, method)
+
+        assert call(path, json=body).status_code == 401, path  # no headers at all
+        assert call(path, headers={"X-API-Key": "wrong-key"}, json=body).status_code == 401, path
+        assert call(path, headers=api_headers(), json=body).status_code == 400, path  # key ok, no actor
+        assert call(path, headers=api_headers(actor="  "), json=body).status_code == 400, path  # blank actor
+
+    # read endpoints require the key too
+    assert api.get("/cases/1").status_code == 401
+    assert api.get("/cases/1/findings").status_code == 401
+    assert api.get("/cases/1/letter").status_code == 401
+    assert api.get("/review-queue").status_code == 401
+
+    # invalid input is 400, and the response body never echoes submitted text
+    r = api.post(
+        "/cases", headers=api_headers("uploader-1"), json={"policy_id": "SECRET_MARKER_TEXT"},
+    )
+    assert r.status_code == 400
+    assert "SECRET_MARKER_TEXT" not in r.text

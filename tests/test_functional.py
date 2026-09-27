@@ -23,6 +23,7 @@ from app.rules import (
     letter_total,
     run_all_rules,
 )
+from conftest import api_headers
 from factories import (
     ADMISSION,
     DAY2,
@@ -776,11 +777,12 @@ def test_fr04_correction_logs_audit_event(db_session):
     assert mismatch.status == "extraction_mismatch"
     bad_line = mismatch.bill_lines[0]
 
-    updated, gate = services.correct_line(
+    updated, gate, correction_audit = services.correct_line(
         db_session, mismatch.id, bad_line.id, {"amount_paise": 100_000},
         reason="Fixed amount for Ram Mehta, phone 9876543210", actor_id="uploader-1",
     )
     assert gate.passed
+    assert correction_audit.entity_type == "bill_line" and correction_audit.entity_id == bad_line.id
     assert mismatch.status == "extracted"
     assert updated.amount_paise == 100_000
     assert updated.corrected is True
@@ -804,7 +806,7 @@ def test_fr04_correction_logs_audit_event(db_session):
     [finding] = current_findings(db_session, case.id)
     finding_id = finding.id
 
-    corrected_line, gate2 = services.correct_line(
+    corrected_line, gate2, _correction_audit2 = services.correct_line(
         db_session, case.id, case.bill_lines[0].id, {"rate_paise": 160_000},
         reason="corrected rate", actor_id="uploader-1",
     )
@@ -1088,7 +1090,7 @@ def test_fr28_audit_event_on_every_state_change(db_session):
     assert not hasattr(services, "delete_audit")
 
 
-def test_fr29_invalid_transition_returns_409(db_session):
+def test_fr29_invalid_transition_returns_409(db_session, api):
     """Every disallowed case/finding transition is rejected with Conflict (mapped to 409
     at the HTTP layer). (FR-29)"""
     make_rate_table(db_session, scheme="PRIVATE", entries=[{"code": "PROC1", "amount_paise": 100_000}])
@@ -1131,3 +1133,46 @@ def test_fr29_invalid_transition_returns_409(db_session):
 
     with pytest.raises(services.Conflict):
         services.set_finding_status(db_session, finding, "rejected", "reviewer-1")  # approved -> rejected
+
+    # Same violations, over HTTP: every one returns 409 (FR-29, §12).
+    r = api.post(f"/cases/{mismatch.id}/analyse", headers=api_headers("uploader-1"))
+    assert r.status_code == 409
+
+    r = api.post(
+        f"/findings/{finding.id}/review", headers=api_headers("reviewer-1"), json={"action": "approve"},
+    )
+    assert r.status_code == 409  # already approved
+
+    r = api.post(
+        f"/findings/{f2.id}/review", headers=api_headers("reviewer-1"), json={"action": "approve"},
+    )
+    assert r.status_code == 409  # superseded, not proposed
+
+    r = api.post(f"/cases/{letter_case.id}/letter", headers=api_headers("reviewer-1"))
+    assert r.status_code == 409  # not approved yet
+
+    # Plus 403 (four-eyes) and 404 (unknown ids), the other §12 error codes for these routes.
+    r = api.post(
+        f"/findings/{f2.id}/review", headers=api_headers("uploader-1"), json={"action": "approve"},
+    )
+    assert r.status_code == 403
+
+    assert api.get("/cases/999999", headers=api_headers()).status_code == 404
+    assert (
+        api.post("/findings/999999/review", headers=api_headers("reviewer-1"), json={"action": "approve"}).status_code
+        == 404
+    )
+    assert api.get("/cases/999999/letter", headers=api_headers()).status_code == 404
+
+
+def test_fr21_health_endpoint_no_auth(api):
+    """/health reports status with no auth required, even with a wrong or missing API
+    key; every other endpoint still requires one. (FR-21)"""
+    r = api.get("/health")
+    assert (r.status_code, r.json()) == (200, {"status": "ok"})
+
+    r = api.get("/health", headers={"X-API-Key": "wrong-key"})
+    assert (r.status_code, r.json()) == (200, {"status": "ok"})
+
+    assert api.get("/review-queue").status_code == 401
+    assert api.get("/review-queue", headers={"X-API-Key": "wrong-key"}).status_code == 401
