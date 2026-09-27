@@ -80,3 +80,19 @@ Decisions from the pre-spec grilling session on `docs/BRIEF.md`. Each entry: que
 ### 17. `sublimits` key validation
 **Decision:** `sublimits` is validated only as `{non-empty str: int ≥0}` — no cross-check against loaded `rate_entries.code`, since SPEC defines no code-format contract and a rate table need not be loaded before its policy.
 **Date:** 2026-09-26
+
+---
+
+## Grilling session: UI support SPEC change (GET /policies, gate_reasons, totals)
+
+### 18. Zeroed vs null totals before analysis
+**Decision:** `GET /cases/{case_id}` always returns a populated `totals` object (from `rules.compute_totals`), never null. Before any findings exist (statuses `uploaded`, `extracted`, `extraction_mismatch`), it is simply all zeros — `compute_totals` already handles zero findings safely, so no special-casing is needed in the schema or the UI.
+**Date:** 2026-09-27
+
+### 19. `gate_reasons` only reflects the current failure
+**Decision:** `gate_reasons` is non-empty only when the case's current status is `extraction_mismatch`; it is `[]` for every other status. The case's stored status already reflects the last gate run, so re-deriving reasons only matters when that run failed — avoiding any risk of a "live re-run" appearing to diverge from the stored status.
+**Date:** 2026-09-27
+
+### 20. `GET /policies` scope
+**Decision:** `GET /policies` requires only the API key (no `X-Actor-Id`, matching other read endpoints) and returns every policy's metadata (id, scheme, title, version, effective dates) with no `?scheme=` filter — the upload UI needs to see all schemes to let the user pick the one matching their bill, and a filter param isn't used anywhere else in §12.
+**Date:** 2026-09-27
