@@ -9,3 +9,8 @@ __pycache__/
 .claude/settings.local.json
 
 *.db.bak
+
+web/node_modules/
+web/dist/
+web/coverage/
+web/*.tsbuildinfo
