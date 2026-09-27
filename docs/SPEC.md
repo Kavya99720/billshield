@@ -291,7 +291,7 @@ Every requirement ID maps to exactly one automated test that gates it in CI: pyt
 | FR-34 | `tests/test_security.py::test_fr34_auth_me_returns_current_reviewer` |
 | FR-35 | `web/src/pages/CaseDetailPage.test.tsx > fr35 groups findings by confidence and shows API totals in rupees` (Vitest, not pytest) |
 | FR-36 | `web/src/pages/CaseDetailPage.test.tsx > fr36 approve requires an inline confirm, then posts with CSRF and refetches; reject requires a reason` (Vitest, not pytest) |
-| FR-37 | `web/src/pages/CaseDetailPage.test.tsx > fr37 generate and view a draft letter as plain text` (Vitest, not pytest) |
+| FR-37 | `web/src/pages/CaseDetailPage.test.tsx > fr37 shows Generate letter only once approved, posts with CSRF, and refetches` (Vitest, not pytest) |
 | AI-01 | `tests/test_ai.py::test_ai01_llm_wrapper_single_entrypoint` |
 | AI-02 | `tests/test_ai.py::test_ai02_timeout_one_retry_then_analysis_partial` |
 | AI-03 | `tests/test_ai.py::test_ai03_llm_output_schema_enforced` |
