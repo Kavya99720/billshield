@@ -61,6 +61,7 @@ graph TD
     mcp_server --> rag
     mcp_server --> masking
     mcp_server --> models
+    mcp_server --> db
 ```
 
 Rules, checked by `tests/test_nfr.py::test_nfr07_import_layering_is_acyclic` (it parses imports with `ast`):
