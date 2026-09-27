@@ -127,6 +127,20 @@ def _table(rows: list[dict]) -> list[dict]:
     return [{k: str(v) for k, v in row.items()} for row in rows]
 
 
+def _case_detail_or_none(detail: object) -> Optional[dict]:
+    """Defensively normalizes a CaseDetailOut payload (app/schemas.py): shows a friendly
+    error and returns None if the shape doesn't match, instead of crashing on a missing
+    key. Fills in defaults for any field that's absent."""
+    if not isinstance(detail, dict) or "case" not in detail or not isinstance(detail["case"], dict):
+        st.error("Unexpected response from the API (missing case data).")
+        return None
+    detail.setdefault("bill_lines", [])
+    detail.setdefault("findings", [])
+    detail.setdefault("totals", {})
+    detail.setdefault("gate_reasons", [])
+    return detail
+
+
 # ---------------------------------------------------------------- state
 
 
@@ -151,16 +165,19 @@ def _tab_upload() -> None:
     if not policies_result["ok"]:
         st.error(policies_result["message"])
         policies = []
+    elif not isinstance(policies_result.get("data"), list):
+        st.error("Unexpected response from the API (expected a list of policies).")
+        policies = []
     else:
-        policies = policies_result["data"] or []
+        policies = policies_result["data"]
 
     if not policies:
         st.info("No policies loaded yet. Ask an admin to load one via POST /admin/policies.")
         return
 
-    labels = [f"{p['scheme']} · {p['title']} · {p['version']}" for p in policies]
+    labels = [f"{p.get('scheme', '?')} · {p.get('title', '?')} · {p.get('version', '?')}" for p in policies]
     choice = st.selectbox("Policy / scheme", options=range(len(policies)), format_func=lambda i: labels[i], key="upload_policy")
-    policy_id = policies[choice]["id"]
+    policy_id = policies[choice].get("id")
 
     upload_file = st.file_uploader("Bill file (.json or .pdf)", type=["json", "pdf"], key="upload_file")
 
@@ -181,8 +198,9 @@ def _tab_upload() -> None:
                     body = None
             if body is not None:
                 result = run_action("upload", "POST", "/cases", json_body=body, actor=actor)
-                if result["ok"]:
-                    case = result["data"]["case"]
+                # POST /cases returns CaseOut directly (app/schemas.py) — not wrapped.
+                case = result.get("data") if result["ok"] else None
+                if isinstance(case, dict) and "id" in case:
                     st.session_state.known_case_ids.append(case["id"])
                     st.session_state.case_id = case["id"]
 
@@ -191,10 +209,16 @@ def _tab_upload() -> None:
         if not result["ok"]:
             st.error(result["message"])
         else:
-            case = result["data"]["case"]
-            st.success(f"Case {case['id']} created ({case['patient_ref']}) — status: {case['status']}")
-            if case["status"] == "extraction_mismatch":
-                _correction_form(case["id"])
+            case = result.get("data")
+            if not isinstance(case, dict) or "id" not in case:
+                st.error("Unexpected response from the API when creating the case.")
+            else:
+                st.success(
+                    f"Case {case['id']} created ({case.get('patient_ref', '?')}) "
+                    f"— status: {case.get('status', '?')}"
+                )
+                if case.get("status") == "extraction_mismatch":
+                    _correction_form(case["id"])
 
 
 def _correction_form(case_id: int) -> None:
@@ -202,15 +226,20 @@ def _correction_form(case_id: int) -> None:
     if not detail_result["ok"]:
         st.error(detail_result["message"])
         return
-    detail = detail_result["data"]
+    detail = _case_detail_or_none(detail_result.get("data"))
+    if detail is None:
+        return
     st.warning("Extraction gate failed — please correct a line:")
     for reason in detail["gate_reasons"]:
         st.write(f"- {reason}")
 
     lines = detail["bill_lines"]
-    st.dataframe(_table(lines), use_container_width=True)
+    if not lines:
+        st.info("No bill lines to correct.")
+        return
+    st.dataframe(_table(lines), width="stretch")
 
-    line_labels = [f"Line {l['line_no']}: {l['description']}" for l in lines]
+    line_labels = [f"Line {l.get('line_no', '?')}: {l.get('description', '')}" for l in lines]
     line_choice = st.selectbox(
         "Line to correct", options=range(len(lines)), format_func=lambda i: line_labels[i], key="correction_line",
     )
@@ -236,7 +265,7 @@ def _correction_form(case_id: int) -> None:
             if rate != -1:
                 body["rate_paise"] = int(rate)
             run_action(
-                "correction", "POST", f"/cases/{case_id}/lines/{selected_line['id']}/correct",
+                "correction", "POST", f"/cases/{case_id}/lines/{selected_line.get('id')}/correct",
                 json_body=body, actor=actor,
             )
 
@@ -244,19 +273,22 @@ def _correction_form(case_id: int) -> None:
     if corr_result is not None:
         if not corr_result["ok"]:
             st.error(corr_result["message"])
+        elif not isinstance(corr_result.get("data"), dict):
+            st.error("Unexpected response from the API for the correction.")
         else:
             data = corr_result["data"]
-            if data["gate_passed"]:
+            if data.get("gate_passed"):
                 st.success("Correction applied — the extraction gate now passes.")
             else:
                 st.warning("Correction applied, but the gate still fails:")
-                for reason_text in data["gate_reasons"]:
+                for reason_text in data.get("gate_reasons", []):
                     st.write(f"- {reason_text}")
 
 
 def _case_selector() -> Optional[int]:
     queue_result = api_call("GET", "/review-queue")
-    queue_ids = [c["id"] for c in queue_result["data"]] if queue_result["ok"] and queue_result["data"] else []
+    queue_data = queue_result.get("data") if queue_result["ok"] else None
+    queue_ids = [c["id"] for c in queue_data if isinstance(c, dict) and "id" in c] if isinstance(queue_data, list) else []
     options = sorted(set(st.session_state.known_case_ids) | set(queue_ids))
 
     if options:
@@ -287,19 +319,22 @@ def _tab_findings() -> None:
     if not detail_result["ok"]:
         st.error(detail_result["message"])
         return
-    detail = detail_result["data"]
+    detail = _case_detail_or_none(detail_result.get("data"))
+    if detail is None:
+        return
     case = detail["case"]
-    st.write(f"Case {case['id']} — status: **{case['status']}**")
+    st.write(f"Case {case.get('id', case_id)} — status: **{case.get('status', '?')}**")
 
-    if case["status"] == "extraction_mismatch":
+    status = case.get("status")
+    if status == "extraction_mismatch":
         st.warning("This case still fails the extraction gate — correct it in the Upload tab first.")
         for reason in detail["gate_reasons"]:
             st.write(f"- {reason}")
         return
 
-    if case["status"] in ("extracted", "analysis_partial"):
-        label = "Retry analysis" if case["status"] == "analysis_partial" else "Analyse"
-        if case["status"] == "analysis_partial":
+    if status in ("extracted", "analysis_partial"):
+        label = "Retry analysis" if status == "analysis_partial" else "Analyse"
+        if status == "analysis_partial":
             st.warning("rules-only, no AI explanation")
         if st.button(label, key="analyse_btn", disabled=busy()):
             actor = st.session_state.actor
@@ -308,8 +343,11 @@ def _tab_findings() -> None:
             else:
                 analyse_result = run_action("analyse", "POST", f"/cases/{case_id}/analyse", actor=actor)
                 if analyse_result["ok"]:
-                    detail = analyse_result["data"]
-                    case = detail["case"]
+                    refreshed = _case_detail_or_none(analyse_result.get("data"))
+                    if refreshed is not None:
+                        detail = refreshed
+                        case = detail["case"]
+                        status = case.get("status")
                 elif analyse_result["status"] == 503:
                     st.error(analyse_result["message"])
 
@@ -317,30 +355,31 @@ def _tab_findings() -> None:
     if analyse_result is not None and not analyse_result["ok"] and analyse_result["status"] == 503:
         st.warning("rules-only, no AI explanation")
 
-    totals = detail["totals"]
-    st.markdown(f"### You may be overcharged {rupees(totals['headline_paise'])}")
-    st.markdown(f"Possibly also {rupees(totals['possibly_also_paise'])} — needs review")
-    st.write(f"Estimated proportionate deduction: {rupees(totals['proportionate_deduction_paise'])}")
-    st.write(f"Itemisation requested: {rupees(totals['itemisation_paise'])}")
-    st.write(f"not_checked: {totals['not_checked_count']} items, {rupees(totals['not_checked_paise'])}")
+    totals = detail.get("totals") or {}
+    st.markdown(f"### You may be overcharged {rupees(totals.get('headline_paise', 0))}")
+    st.markdown(f"Possibly also {rupees(totals.get('possibly_also_paise', 0))} — needs review")
+    st.write(f"Estimated proportionate deduction: {rupees(totals.get('proportionate_deduction_paise', 0))}")
+    st.write(f"Itemisation requested: {rupees(totals.get('itemisation_paise', 0))}")
+    st.write(f"not_checked: {totals.get('not_checked_count', 0)} items, {rupees(totals.get('not_checked_paise', 0))}")
 
-    lines_by_id = {l["id"]: l for l in detail["bill_lines"]}
-    for finding in detail["findings"]:
-        line = lines_by_id.get(finding["bill_line_id"])
-        line_label = f"Line {line['line_no']} ({line['description']})" if line else "Package-level"
-        label = TYPE_LABELS.get(finding["type"], finding["type"])
-        header = f"{label} — {line_label} — {rupees(finding['amount_paise']) if finding['amount_paise'] is not None else '—'}"
-        if finding["type"] == "suspicious_instruction_in_document":
+    lines_by_id = {l["id"]: l for l in detail.get("bill_lines", []) if "id" in l}
+    for finding in detail.get("findings", []):
+        line = lines_by_id.get(finding.get("bill_line_id"))
+        line_label = f"Line {line.get('line_no', '?')} ({line.get('description', '')})" if line else "Package-level"
+        label = TYPE_LABELS.get(finding.get("type"), finding.get("type", "unknown"))
+        amount = finding.get("amount_paise")
+        header = f"{label} — {line_label} — {rupees(amount) if amount is not None else '—'}"
+        if finding.get("type") == "suspicious_instruction_in_document":
             st.error(header)
         else:
             st.markdown(f"**{header}**")
-        badge = "🟡 needs review" if finding["confidence"] == "needs_review" else "🟢 sure"
-        st.caption(f"{badge} · status: {finding['status']}")
-        st.write(finding["explanation"] or "No AI explanation.")
+        badge = "🟡 needs review" if finding.get("confidence") == "needs_review" else "🟢 sure"
+        st.caption(f"{badge} · status: {finding.get('status', '?')}")
+        st.write(finding.get("explanation") or "No AI explanation.")
         citation = " / ".join(
-            p for p in (finding["citation_document"], finding["citation_section"], finding["citation_version"]) if p
+            p for p in (finding.get("citation_document"), finding.get("citation_section"), finding.get("citation_version")) if p
         )
-        if finding["citation_chunk"]:
+        if finding.get("citation_chunk"):
             citation += f" / {finding['citation_chunk']}"
         st.caption(f"Citation: {citation}")
         st.divider()
@@ -357,20 +396,25 @@ def _tab_review() -> None:
     if not detail_result["ok"]:
         st.error(detail_result["message"])
         return
-    proposed = [f for f in detail_result["data"]["findings"] if f["status"] == "proposed"]
+    detail = _case_detail_or_none(detail_result.get("data"))
+    if detail is None:
+        return
+    proposed = [f for f in detail.get("findings", []) if f.get("status") == "proposed"]
     if not proposed:
         st.info("No findings awaiting review on this case.")
         return
 
     for finding in proposed:
-        label = TYPE_LABELS.get(finding["type"], finding["type"])
-        st.markdown(f"**{label}** — {rupees(finding['amount_paise']) if finding['amount_paise'] is not None else '—'}")
-        st.caption(finding["explanation"] or "No AI explanation.")
-        edited = st.text_area("Edited explanation (optional)", key=f"edited_{finding['id']}")
-        reason = st.text_input("Reject reason (required to reject)", key=f"reason_{finding['id']}")
+        finding_id = finding.get("id")
+        label = TYPE_LABELS.get(finding.get("type"), finding.get("type", "unknown"))
+        amount = finding.get("amount_paise")
+        st.markdown(f"**{label}** — {rupees(amount) if amount is not None else '—'}")
+        st.caption(finding.get("explanation") or "No AI explanation.")
+        edited = st.text_area("Edited explanation (optional)", key=f"edited_{finding_id}")
+        reason = st.text_input("Reject reason (required to reject)", key=f"reason_{finding_id}")
 
         col1, col2 = st.columns(2)
-        if col1.button("Approve", key=f"approve_{finding['id']}", disabled=busy()):
+        if col1.button("Approve", key=f"approve_{finding_id}", disabled=busy()):
             actor = st.session_state.actor
             if not actor.strip():
                 st.warning("Enter who you're signed in as in the sidebar first.")
@@ -378,8 +422,8 @@ def _tab_review() -> None:
                 body = {"action": "approve"}
                 if edited.strip():
                     body["edited_explanation"] = edited
-                run_action(f"review_{finding['id']}", "POST", f"/findings/{finding['id']}/review", json_body=body, actor=actor)
-        if col2.button("Reject", key=f"reject_{finding['id']}", disabled=busy()):
+                run_action(f"review_{finding_id}", "POST", f"/findings/{finding_id}/review", json_body=body, actor=actor)
+        if col2.button("Reject", key=f"reject_{finding_id}", disabled=busy()):
             actor = st.session_state.actor
             if not actor.strip():
                 st.warning("Enter who you're signed in as in the sidebar first.")
@@ -389,14 +433,17 @@ def _tab_review() -> None:
                 body = {"action": "reject", "reason": reason}
                 if edited.strip():
                     body["edited_explanation"] = edited
-                run_action(f"review_{finding['id']}", "POST", f"/findings/{finding['id']}/review", json_body=body, actor=actor)
+                run_action(f"review_{finding_id}", "POST", f"/findings/{finding_id}/review", json_body=body, actor=actor)
 
-        review_result = st.session_state.results.get(f"review_{finding['id']}")
+        review_result = st.session_state.results.get(f"review_{finding_id}")
         if review_result is not None:
             if not review_result["ok"]:
                 st.error(review_result["message"])
+            elif isinstance(review_result.get("data"), dict) and isinstance(review_result["data"].get("review"), dict):
+                action = review_result["data"]["review"].get("action", "?")
+                st.success(f"Finding {finding_id}: {action}d")
             else:
-                st.success(f"Finding {finding['id']}: {review_result['data']['review']['action']}d")
+                st.error("Unexpected response from the API for the review.")
         st.divider()
 
 
@@ -423,6 +470,8 @@ def _tab_letter() -> None:
         if result is not None:
             if not result["ok"]:
                 st.error(result["message"])
+            elif not isinstance(result.get("data"), dict) or "content" not in result["data"]:
+                st.error("Unexpected response from the API for the letter.")
             else:
                 st.text(result["data"]["content"])
 
@@ -435,7 +484,10 @@ def _tab_queue() -> None:
     if not result["ok"]:
         st.error(result["message"])
         return
-    st.dataframe(_table(result["data"]), use_container_width=True)
+    if not isinstance(result.get("data"), list):
+        st.error("Unexpected response from the API (expected a list of cases).")
+        return
+    st.dataframe(_table(result["data"]), width="stretch")
 
 
 # ---------------------------------------------------------------- main
