@@ -96,3 +96,19 @@ Decisions from the pre-spec grilling session on `docs/BRIEF.md`. Each entry: que
 ### 20. `GET /policies` scope
 **Decision:** `GET /policies` requires only the API key (no `X-Actor-Id`, matching other read endpoints) and returns every policy's metadata (id, scheme, title, version, effective dates) with no `?scheme=` filter — the upload UI needs to see all schemes to let the user pick the one matching their bill, and a filter param isn't used anywhere else in §12.
 **Date:** 2026-09-27
+
+---
+
+## Grilling session: `compute_totals` per-line double-count fix
+
+### 21. Which totals the "at most once per line" rule binds
+**Decision:** The rule binds only `headline_paise` and `possibly_also_paise` — the two totals computed by summing across a *set* of finding types (`HEADLINE_TYPES`, `POSSIBLY_ALSO_TYPES`). Those are the only totals where two different finding types on the same bill line could both count and double the line's paise (e.g. `possible_duplicate` + `possible_non_payable` on the same unmatched line). `proportionate_deduction_paise`, `itemisation_paise` and `not_checked_paise` are each computed over a single type via `of_type()`, and `run_all_rules` already dedupes by `(bill_line_id, type)`, so a single type can never produce two findings on one line — no cap needed there.
+**Date:** 2026-09-27
+
+### 22. Cap-at-max vs sum-with-dedup trade-off
+**Decision:** Each bill line's contribution to `headline_paise`/`possibly_also_paise` is capped at that line's single largest qualifying finding amount, not the sum of all its qualifying findings. If a line genuinely carries two distinct issues (e.g. a duplicate charge and a separately non-payable item), the total under-represents it — but every individual finding still appears in the findings list and letter for the reviewer to see and act on separately; only the aggregate total avoids counting the same paise twice. This matches FR-16's existing principle that every paise of overcharge is attributed to exactly one finding. Findings with `bill_line_id IS NULL` are unaffected and continue to count individually, since there is no line to cap by.
+**Date:** 2026-09-27
+
+### 23. Letter total and the cross-total per-line ceiling
+**Decision:** (1) `letter_total` (FR-19) uses the same per-line capping as `compute_totals`, over approved findings only, so with every counted finding approved the letter total always equals `headline_paise + possibly_also_paise` — the UI and the letter can never disagree. (2) Across the two totals, a line's `possibly_also` contribution is `max(0, largest possibly_also amount on the line − that line's headline contribution)`, so `headline + possibly_also` for a line never exceeds its billed amount (e.g. `rate_above_schedule` + `possible_duplicate` on one line counts the line's billed amount at most once). Carve-out: a matched package's procedure line may exceed its own billed amount, because `package_overcharge` spans the procedure line and its inclusion lines (FR-09); its ceiling is the package's billed sum, and FR-09 amounts are left unchanged (clamping them would break FR-09/FR-16/FR-31).
+**Date:** 2026-09-27

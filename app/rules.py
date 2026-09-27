@@ -523,6 +523,36 @@ def _amount_sum(findings: Iterable[Finding]) -> int:
     return sum(f.amount_paise for f in findings if f.amount_paise is not None)
 
 
+def _capped_per_line_sum(findings: Iterable[Finding]) -> tuple[int, int]:
+    """(headline, possibly_also) over non-excluded findings. Each bill line counts once per
+    total, at its largest qualifying amount, and its possibly-also share is only what exceeds
+    its headline share; findings with no bill line count individually. (FR-16, FR-19, SPEC §5)"""
+    headline: dict[int, int] = {}
+    possibly: dict[int, int] = {}
+    headline_unlined = possibly_unlined = 0
+    for f in findings:
+        if f.amount_paise is None or f.excluded_from_total:
+            continue
+        if f.type in HEADLINE_TYPES and f.confidence == "sure":
+            by_line, is_headline = headline, True
+        elif f.type in POSSIBLY_ALSO_TYPES:
+            by_line, is_headline = possibly, False
+        else:
+            continue
+        if f.bill_line_id is None:
+            if is_headline:
+                headline_unlined += f.amount_paise
+            else:
+                possibly_unlined += f.amount_paise
+        else:
+            by_line[f.bill_line_id] = max(by_line.get(f.bill_line_id, 0), f.amount_paise)
+    return (
+        headline_unlined + sum(headline.values()),
+        possibly_unlined
+        + sum(max(0, amount - headline.get(line_id, 0)) for line_id, amount in possibly.items()),
+    )
+
+
 def counts_toward_letter_total(f: Finding) -> bool:
     """Approved, not excluded, non-null amount, and a headline or "possibly also" type
     (FR-19) — the single predicate the letter total and the letter's disputed-items
@@ -537,18 +567,17 @@ def counts_toward_letter_total(f: Finding) -> bool:
 
 def compute_totals(db: Session, case_id: int) -> Totals:
     """Headline (`sure`, not excluded), "possibly also" and separately shown amounts, over the
-    current analysis_run only; never folded together. (FR-16, FR-31)"""
+    current analysis_run only; never folded together, each bill line counted at most once
+    per total. (FR-16, FR-31, SPEC §5)"""
     findings = current_findings(db, case_id)
-    counted = [f for f in findings if not f.excluded_from_total]
+    headline, possibly_also = _capped_per_line_sum(findings)
 
     def of_type(type_: str) -> list[Finding]:
         return [f for f in findings if f.type == type_]
 
     return Totals(
-        headline_paise=_amount_sum(
-            f for f in counted if f.confidence == "sure" and f.type in HEADLINE_TYPES
-        ),
-        possibly_also_paise=_amount_sum(f for f in counted if f.type in POSSIBLY_ALSO_TYPES),
+        headline_paise=headline,
+        possibly_also_paise=possibly_also,
         proportionate_deduction_paise=_amount_sum(of_type("estimated_proportionate_deduction")),
         itemisation_paise=_amount_sum(of_type("request_itemisation")),
         not_checked_paise=_amount_sum(of_type("not_checked")),
@@ -557,6 +586,9 @@ def compute_totals(db: Session, case_id: int) -> Totals:
 
 
 def letter_total(db: Session, case_id: int) -> int:
-    """Sum of approved headline or "possibly also" findings with a non-null amount and
-    `excluded_from_total = false`, current analysis_run only. (FR-19)"""
-    return _amount_sum(f for f in current_findings(db, case_id) if counts_toward_letter_total(f))
+    """Approved headline or "possibly also" findings with a non-null amount and
+    `excluded_from_total = false`, current analysis_run only, capped per bill line exactly as
+    compute_totals is, so the letter and the UI never disagree. (FR-19, SPEC §5)"""
+    return sum(
+        _capped_per_line_sum(f for f in current_findings(db, case_id) if counts_toward_letter_total(f))
+    )
