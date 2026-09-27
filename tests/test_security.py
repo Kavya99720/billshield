@@ -83,6 +83,25 @@ def test_sec02_two_pass_masking():
     assert scan(mask_text(text, identity), identity) == []
 
 
+def test_sec02_common_word_name_part_not_masked():
+    """A single name part that is also a common English word (e.g. a patient named
+    "...One"/"...Test") must never be masked on its own — that would blind the SEC-03
+    outbound guard to any ordinary agent/system-prompt text using the word. The full
+    name, and every other identity field, is still masked in full. (SEC-02, SEC-03)"""
+    identity = _identity(patient_name="Test Patient One", uhid="MH0123456789")
+
+    agent_text = "Step one: recall reviewer feedback. This is a test of the agent."
+    masked = mask_text(agent_text, identity)
+    assert masked == agent_text
+    assert "[PATIENT]" not in masked
+
+    full_name_text = "Patient Test Patient One was admitted."
+    assert mask_text(full_name_text, identity) == "Patient [PATIENT] was admitted."
+
+    # every other identity field is still masked as usual
+    assert mask_text("UHID: MH0123456789", identity) == "UHID: [UHID]"
+
+
 def test_dates_to_day_offsets():
     """Exact dates become day offsets relative to admission_date. (SEC-02)"""
     admission = date(2026, 1, 1)

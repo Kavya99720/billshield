@@ -81,11 +81,6 @@ def test_nfr04_end_to_end_under_ten_seconds(api):
     policy_id = r.json()["policy"]["id"]
 
     bill = json.loads((SAMPLE_BILLS / "clean_bill.json").read_text())
-    # "Test Patient One" has "One" as a maskable name-part (masking.py, SEC-02); "one" is
-    # common enough in ordinary agent/system-prompt English that mask_text's word-bounded
-    # match blocks every real agent call outbound (SEC-03) — a pre-existing masking gap
-    # unrelated to this HTTP layer. Use a name without that collision for this test.
-    bill["header"]["patient_name"] = "Sunita Rao"
     r = api.post("/cases", headers=api_headers("uploader-1"), json={"policy_id": policy_id, "bill": bill})
     assert r.status_code == 201
     case_id = r.json()["id"]
@@ -123,11 +118,11 @@ def test_nfr04_end_to_end_under_ten_seconds(api):
     assert r.status_code == 201
     masked_content = r.json()["content"]
     assert "[PATIENT]" in masked_content
-    assert "Sunita Rao" not in masked_content
+    assert "Ravikiran Hegde" not in masked_content
 
     r = api.get(f"/cases/{case_id}/letter", headers=api_headers())
     assert r.status_code == 200
-    assert "Sunita Rao" in r.json()["content"]
+    assert "Ravikiran Hegde" in r.json()["content"]
 
     r = api.get(f"/cases/{case_id}", headers=api_headers())
     assert r.json()["case"]["status"] == "letter_ready"

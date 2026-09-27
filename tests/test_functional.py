@@ -630,7 +630,7 @@ def test_fr02_extracts_structured_lines():
     assert [l.category for l in clean.lines] == ["room", "doctor_fee", "investigation", "medicine"]
     assert all(type(l.amount_paise) is int for l in clean.lines)
     assert check_arithmetic(clean.lines, clean.header.bill_total_paise).passed
-    assert clean.identity.patient_name == "Test Patient One"
+    assert clean.identity.patient_name == "Ravikiran Hegde"
 
     messy = extract_json(json.loads((SAMPLE_BILLS / "messy_bill.json").read_text()))
     assert messy.method == "json"
@@ -676,7 +676,7 @@ def test_fr02_extracts_structured_lines():
             "Admission Date: 01/07/2026",
             "Discharge Date: 03/07/2026",
             "Grand Total: 150",
-            "Patient Name: Test Patient Three",
+            "Patient Name: Deepika Nair",
             "Pharmacy bundle dispensed on 01/07/2026, see attached invoice for details.",
         ]
     )
@@ -704,7 +704,7 @@ def test_fr02_extracts_structured_lines():
     assert len(fake_llm.calls) == 1
     payload = fake_llm.calls[0]["user"]
     assert "<bill_data>" in payload
-    assert "Test Patient Three" not in payload
+    assert "Deepika Nair" not in payload
     assert "01/07/2026" not in payload
     [f_line] = fallback_bill.lines
     assert (f_line.rate_paise, f_line.amount_paise, f_line.category) == (1_500, 15_000, "medicine")
@@ -720,7 +720,7 @@ def test_fr01_upload_creates_case(db_session):
     case = svc_case(
         db_session, policy,
         [line("X-ray chest", 50_000), line("CBC", 30_000, quantity=2)],
-        identity={"patient_name": "Test Patient", "phone": "9999900001"},
+        identity={"patient_name": "Arjun Balasubramanian", "phone": "9999900001"},
     )
     assert case.status == "extracted"
     assert case.uploaded_by == "uploader-1"
@@ -728,7 +728,7 @@ def test_fr01_upload_creates_case(db_session):
     assert len(case.bill_lines) == 2
 
     identity = masking.load_identity(db_session, case.id)
-    assert identity.patient_name == "Test Patient"
+    assert identity.patient_name == "Arjun Balasubramanian"
     assert identity.phone == "9999900001"
 
     events = db_session.query(AuditEvent).filter_by(entity_type="case", entity_id=case.id).all()

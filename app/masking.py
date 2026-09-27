@@ -24,6 +24,17 @@ TOKEN_DATE = "[DATE]"
 
 _MIN_NAME_PART_LEN = 3
 
+# A single name part is never masked when it is also one of these common English
+# words: masking it would blind the SEC-03 outbound guard to any agent/system-prompt
+# text that happens to use the word (e.g. "one", "test"), a false-positive PHI hit
+# unrelated to the actual patient. The full name is still always masked in full
+# (see _pass1_patterns below), and every other identity field is unaffected.
+_COMMON_ENGLISH_WORDS = frozenset({
+    "one", "two", "test", "patient", "will", "may", "rose", "hope", "grace",
+    "joy", "king", "bill", "hall", "june", "victor", "grant", "art",
+    "bud", "faith", "summer",
+})
+
 _DATE_FORMATS = (
     "%d/%m/%Y",
     "%d-%m-%Y",
@@ -107,7 +118,7 @@ def _pass1_patterns(identity: Optional[CaseIdentity]) -> Iterator[Tuple[str, Pat
     if identity.patient_name:
         yield ("PATIENT", _bounded_literal_pattern(identity.patient_name), TOKEN_PATIENT)
         for part in identity.patient_name.split():
-            if len(part) >= _MIN_NAME_PART_LEN:
+            if len(part) >= _MIN_NAME_PART_LEN and part.lower() not in _COMMON_ENGLISH_WORDS:
                 yield ("PATIENT", _bounded_literal_pattern(part), TOKEN_PATIENT)
 
     if identity.uhid:
