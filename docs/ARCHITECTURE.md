@@ -23,7 +23,8 @@
 | `app/letters.py` | Render the masked letter from approved findings (stored masked); view-time substitution of real details (**reads `case_identity`**) | FR-19, SEC-09, SEC-11 |
 | `mcp_server.py` | stdio MCP server, 4 read-only tools, every output passed through `masking` | FR-22, FR-23, FR-24, NFR-06 |
 | `ui/app.py` | Streamlit UI; talks to the API over `httpx` only and imports nothing from `app/` | FR-30, FR-31 |
-| `web/` | Read-only React/TS frontend (login, case list, case detail); talks to the API over HTTP via a same-origin `/api` dev proxy only, imports nothing from `app/` or `ui/`, uses only the session cookie (never the API key) | FR-35, SEC-22 |
+| `web/` | React/TS frontend: login, case list, case detail, approve/reject a finding, draft letter view (FR-36, FR-37); talks to the API over HTTP via a same-origin `/api` dev proxy only, imports nothing from `app/` or `ui/`, uses only the session cookie (never the API key) | FR-35, FR-36, FR-37, SEC-22 |
+| `web/e2e/` | One Playwright browser end-to-end test against a throwaway DB and a second uvicorn instance; never touches `billshield.db` or the developer's `.env` | NFR-08 |
 | `scripts/` | `load_reference_data.py` (calls the `services` admin loaders), `seed_samples.py` (loads `samples/`) | FR-26 |
 | `evals/run_golden.py` | Golden set against the real LLM; writes `docs/EVALS.md` | NFR-05 |
 

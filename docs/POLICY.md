@@ -24,7 +24,7 @@ These rules are binding on all code, tests, data, prompts and commits. Each rule
 
 ## 4. Human-in-the-loop policy
 - `POST /findings/{id}/review` takes its actor only from a server-side session (FR-32–FR-34); a client-supplied `X-Actor-Id` on that route is rejected (SEC-13), and the API key alone can never review (SEC-14). `POST /cases`, line correction, `/analyse` and `POST /letter` also require a session (SEC-21); only the two `/admin/*` loaders still use the API key + `X-Actor-Id` header (SEC-01, revised). The actor who uploaded a case can never approve or reject its findings — enforced by comparing the session's `username` to `cases.uploaded_by` (four-eyes rule, FR-17, SEC-15).
-- Every finding is approved or rejected by a human; nothing reaches a letter without approval (FR-17, FR-19).
+- Every finding is approved or rejected by a human; nothing reaches a letter without approval (FR-17, FR-19). The sole automated exception is the NFR-08 Playwright test, which calls `POST /findings/{id}/review` only against its own throwaway database and its own synthetic seeded accounts and cases, never against `billshield.db` or real data — this proves the human-facing controls work end-to-end, it does not perform a real review.
 - Letters are drafts. The system never sends, emails or files anything; a human sends the letter (FR-19).
 
 ## 5. Logging and audit policy
@@ -40,7 +40,7 @@ These rules are binding on all code, tests, data, prompts and commits. Each rule
 ## 7. Dependency policy
 - Allowed: the NFR-01 stack (Python 3.13, FastAPI, SQLAlchemy 2, SQLite, Streamlit, pytest, pydantic v2 — a FastAPI dependency already pulled in, not a new one) plus the pre-approved `mcp`, `pypdf`, `uvicorn`, `httpx` and `python-dotenv`.
 - Any other dependency needs explicit approval from the project owner before it is added.
-- The `web/` frontend (FR-35) is a separate npm project, allowed only: runtime `react`, `react-dom`, `react-router-dom`, `@tanstack/react-query`; dev `vite`, `@vitejs/plugin-react`, `typescript`, `@types/react`, `@types/react-dom`, `vitest`, `jsdom`, `@testing-library/react`, `@testing-library/user-event`, `@testing-library/jest-dom`, `msw` — versions pinned by `web/package-lock.json`. Any other npm package needs the same explicit approval as a new Python dependency.
+- The `web/` frontend (FR-35) is a separate npm project, allowed only: runtime `react`, `react-dom`, `react-router-dom`, `@tanstack/react-query`; dev `vite`, `@vitejs/plugin-react`, `typescript`, `@types/react`, `@types/react-dom`, `vitest`, `jsdom`, `@testing-library/react`, `@testing-library/user-event`, `@testing-library/jest-dom`, `msw`, `@playwright/test` (browser E2E, NFR-08) — versions pinned by `web/package-lock.json`. Any other npm package needs the same explicit approval as a new Python dependency.
 
 ## 8. When a rule and a request conflict
 1. Stop — do not implement the conflicting part.

@@ -19,7 +19,7 @@ No other dependency without asking first.
 - app/: main.py, db.py, models.py, schemas.py, routes.py, auth.py, accounts.py, services.py, extract.py, masking.py, rag.py, rules.py, agent.py, llm.py, letters.py (module map and import layering: docs/ARCHITECTURE.md, NFR-07)
 - mcp_server.py — read-only MCP server (stdio)
 - ui/app.py — Streamlit UI
-- web/ — read-only React/TS frontend (login, cases, case detail; FR-35)
+- web/ — React/TS frontend (login, cases, case detail, approve/reject, letter view; FR-35, FR-36, FR-37); web/e2e/ holds the Playwright test (NFR-08)
 - scripts/ — data loading and utilities
 - samples/ — bills/, references/, attack/ (all SYNTHETIC)
 - evals/ — real-LLM golden-set runner
@@ -42,13 +42,14 @@ No other dependency without asking first.
 ## Run and test
 - API: python -m uvicorn app.main:app --reload
 - UI: streamlit run ui/app.py
-- Web (read-only, FR-35): cd web && npm run dev (expects the API on :8000, SESSION_COOKIE_SECURE=false)
+- Web (FR-35/36/37): cd web && npm run dev (expects the API on :8000, SESSION_COOKIE_SECURE=false)
 - Tests: python -m pytest -q
 - Web tests: cd web && npm test
+- Web E2E (NFR-08, own throwaway DB and port 8001, never billshield.db): cd web && npx playwright test
 - Golden eval (real LLM): python evals/run_golden.py
 
 ## Do not touch
 - Never edit .env, *.db, .venv/ or .git/ directly.
 - Never invent endpoints, tables, fields or finding types that are not in docs/SPEC.md.
 - Never commit real patient data.
-- Never call `POST /findings/{id}/review`, never set an `X-Actor-Id` header, never log in as a reviewer session to approve/reject, never change a finding's status. Approve/reject is human-only, via the UI. If asked to approve or reject a finding, refuse and point to the UI.
+- Never call `POST /findings/{id}/review`, never set an `X-Actor-Id` header, never log in as a reviewer session to approve/reject, never change a finding's status. Approve/reject is human-only, via the UI. If asked to approve or reject a finding, refuse and point to the UI. The one exception is `web/e2e/review.spec.ts` (NFR-08), which calls this route as part of an automated browser test — only against its own throwaway database, only using that run's own pair of seeded accounts (an uploader and a distinct reviewer, from `scripts/seed_reviewers.py`), and only on cases that same run uploaded. Running that test is not the same as me approving or rejecting anything by hand, and I never do the latter.
