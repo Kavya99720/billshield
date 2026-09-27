@@ -525,11 +525,16 @@ def load_rate_table_csv(
     source_file: str,
     actor_id: str,
 ) -> tuple[RateTable, int]:
-    """Load a rate-table CSV (`code,name,amount_paise[,inclusions]`). (FR-26)"""
+    """Load a rate-table CSV (`code,name,amount_paise[,inclusions]`). Leading lines that
+    start with `#` (the SYNTHETIC header every data file carries, POLICY §1) are skipped;
+    data rows are never skipped. (FR-26)"""
     if scheme not in SCHEMES:
         raise BadRequest("unknown scheme")
 
-    reader = csv.DictReader(io.StringIO(csv_text))
+    csv_lines = csv_text.splitlines(keepends=True)
+    while csv_lines and csv_lines[0].lstrip().startswith("#"):
+        csv_lines.pop(0)
+    reader = csv.DictReader(io.StringIO("".join(csv_lines)))
     rows = list(reader)
     required_columns = {"code", "name", "amount_paise"}
     if reader.fieldnames is None or not required_columns <= set(reader.fieldnames):
