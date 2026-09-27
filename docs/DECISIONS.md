@@ -140,3 +140,23 @@ Decisions from the pre-spec grilling session on `docs/BRIEF.md`. Each entry: que
 ### 29. Login failure disclosure and timing
 **Decision:** Every login failure — unknown username, wrong password, inactive account — returns the identical `401` body. An unknown username still runs a full `scrypt` hash against a fixed dummy hash before rejecting, so a timing side-channel can't distinguish "no such user" from "wrong password" (SEC-18).
 **Date:** 2026-09-27
+
+---
+
+## Grilling session: Phase B — read-only React frontend
+
+### 30. `/cases` list source: queue + per-case totals, not a new endpoint
+**Decision:** `web/`'s case list calls `GET /review-queue` for the row set, then one `GET /cases/{id}` per row to show `totals.headline_paise` — no backend change, since `CaseOut` (the queue's row shape) carries no totals and there is no SPEC-listed "list all cases" endpoint. This means cases outside the queue (`uploaded`, `extracted`, `approved`, `letter_ready`) don't appear in the list; they're reachable only by navigating directly to `/cases/:id`. The N+1 request pattern is accepted at PoC scale (a handful of demo cases); a real "list cases with totals" endpoint is future work if the list view needs to scale or needs those extra statuses.
+**Date:** 2026-09-28
+
+### 31. npm dependency set
+**Decision:** React + TypeScript + Vite, React Router for routing, TanStack Query for server-state caching, MSW for test-time API mocking — the same shape as most small React SPAs, and each library earns its place: Query avoids hand-rolled fetch/loading/cache state, MSW lets the Vitest suite mock the FastAPI responses without a real server or the fake LLM. No CSS framework, no state-management library beyond Query — none is needed for three read-only pages. Pinned by `web/package-lock.json`; anything else needs the same approval as a new Python dependency (POLICY §7).
+**Date:** 2026-09-28
+
+### 32. CSRF token lifetime in the browser
+**Decision:** The CSRF token lives only in React state (from `GET /auth/me` or the `POST /auth/login` response), never in `localStorage`/`sessionStorage` (SEC-22). A page reload loses it and re-fetches it via `/auth/me`, which the session cookie (httpOnly, survives reloads) still authenticates. This trades a little state-loss-on-reload inconvenience for never persisting a security token in JS-readable storage, where an XSS bug would otherwise be able to read and exfiltrate it.
+**Date:** 2026-09-28
+
+### 33. Money formatting without float math
+**Decision:** `formatPaise` never divides by 100 in floating point. It splits the integer paise into a rupee integer part and a two-digit paise remainder using integer `Math.trunc`/`%`, builds an exact decimal string (`"1500.00"`), and only then hands that string to `Intl.NumberFormat('en-IN', {style:'currency', currency:'INR'})` for locale grouping/symbol — `Intl.NumberFormat.format` accepts a string and parses it exactly, so no float rounding ever touches a money value, matching POLICY §2's paise-only rule even though this is display-only code that never computes an amount.
+**Date:** 2026-09-28

@@ -19,6 +19,7 @@ No other dependency without asking first.
 - app/: main.py, db.py, models.py, schemas.py, routes.py, auth.py, accounts.py, services.py, extract.py, masking.py, rag.py, rules.py, agent.py, llm.py, letters.py (module map and import layering: docs/ARCHITECTURE.md, NFR-07)
 - mcp_server.py — read-only MCP server (stdio)
 - ui/app.py — Streamlit UI
+- web/ — read-only React/TS frontend (login, cases, case detail; FR-35)
 - scripts/ — data loading and utilities
 - samples/ — bills/, references/, attack/ (all SYNTHETIC)
 - evals/ — real-LLM golden-set runner
@@ -41,7 +42,9 @@ No other dependency without asking first.
 ## Run and test
 - API: python -m uvicorn app.main:app --reload
 - UI: streamlit run ui/app.py
+- Web (read-only, FR-35): cd web && npm run dev (expects the API on :8000, SESSION_COOKIE_SECURE=false)
 - Tests: python -m pytest -q
+- Web tests: cd web && npm test
 - Golden eval (real LLM): python evals/run_golden.py
 
 ## Do not touch

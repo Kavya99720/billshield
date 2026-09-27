@@ -40,6 +40,7 @@ These rules are binding on all code, tests, data, prompts and commits. Each rule
 ## 7. Dependency policy
 - Allowed: the NFR-01 stack (Python 3.13, FastAPI, SQLAlchemy 2, SQLite, Streamlit, pytest, pydantic v2 — a FastAPI dependency already pulled in, not a new one) plus the pre-approved `mcp`, `pypdf`, `uvicorn`, `httpx` and `python-dotenv`.
 - Any other dependency needs explicit approval from the project owner before it is added.
+- The `web/` frontend (FR-35) is a separate npm project, allowed only: runtime `react`, `react-dom`, `react-router-dom`, `@tanstack/react-query`; dev `vite`, `@vitejs/plugin-react`, `typescript`, `@types/react`, `@types/react-dom`, `vitest`, `jsdom`, `@testing-library/react`, `@testing-library/user-event`, `@testing-library/jest-dom`, `msw` — versions pinned by `web/package-lock.json`. Any other npm package needs the same explicit approval as a new Python dependency.
 
 ## 8. When a rule and a request conflict
 1. Stop — do not implement the conflicting part.
