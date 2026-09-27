@@ -63,6 +63,13 @@ class ReviewRequest(_Base):
     edited_explanation: Optional[str] = None
 
 
+class LoginRequest(_Base):
+    """POST /auth/login. (FR-32)"""
+
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=1024)
+
+
 class RateTableUpload(_Base):
     """POST /admin/rate-tables. (FR-26)"""
 
@@ -262,3 +269,14 @@ class HealthOut(_Base):
     """GET /health. (FR-21)"""
 
     status: Literal["ok"] = "ok"
+
+
+class MeOut(_Base):
+    """POST /auth/login, GET /auth/me. `csrf_token` must be echoed back as
+    `X-CSRF-Token` on every session-authenticated state change (FR-32, FR-34, SEC-17)."""
+
+    username: str
+    display_name: str
+    role: str
+    csrf_token: str
+    expires_at: datetime

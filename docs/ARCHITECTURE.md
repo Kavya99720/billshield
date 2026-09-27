@@ -12,7 +12,7 @@
 | `app/schemas.py` | pydantic v2 request/response models; no `case_identity` field ever appears | §12, FR-24 |
 | `app/auth.py` | API-key check for `/admin/*`, and the session/CSRF/four-eyes-role dependencies used by every other write and read route (`401`/`400`/`403`) | SEC-01, SEC-12–SEC-21 |
 | `app/accounts.py` | Reviewer accounts, scrypt password hashing, session issuance/resolution/revocation, signed cookie, CSRF token, login lockout | FR-32–FR-34, SEC-16–SEC-20 |
-| `app/routes.py` | HTTP only: parse, call a service, map domain errors to `400/403/404/409/503` | §12, AI-06 |
+| `app/routes.py` | HTTP only: parse, call a service, map domain errors to `400/403/404/409/503`; `/auth/login`, `/auth/logout`, `/auth/me` call `app/accounts.py` directly (thin auth CRUD, no case/finding logic) | §12, AI-06, FR-32-FR-34 |
 | `app/services.py` | Case and finding state machines and the single transition guard; audit writer; upload; policy listing; line correction (supersede, `analysis_run`++, gate re-run); case detail (with `rules.compute_totals` and `gate_reasons`); analyse orchestration and retry; review with the four-eyes check and the `in_review` → `approved` / `closed_no_findings` transitions; `agent_memory` write; review queue; admin loaders | FR-01, FR-03, FR-04, FR-17, FR-18, FR-20, FR-26, FR-28, FR-29, FR-31, §2 |
 | `app/extract.py` | Bill text (pypdf) → structured lines + `category`; deterministic parser first, LLM fallback through `llm.py` | FR-02 |
 | `app/rules.py` | Every deterministic check and **every amount and total**: extraction gate / `check_arithmetic`, duplicates, package match, inclusion billed separately, room-rent cap, proportionate deduction, non-payable (via `rag`), itemisation, `not_checked`, rate-above-schedule, SEC-06 detector, supersession flags, `compute_totals`, `letter_total`; sets confidence | FR-03, FR-05, FR-07–FR-16, FR-19, FR-25, FR-27, FR-31, SEC-06, AI-04 |
@@ -35,6 +35,7 @@ graph TD
     routes --> auth
     routes --> schemas
     routes --> services
+    routes --> accounts
     auth --> accounts
     accounts --> models
     accounts --> db

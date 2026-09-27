@@ -7,7 +7,7 @@ from pathlib import Path
 from app.db import utc_now
 from app.llm import FakeProvider
 from app.models import Case, Policy
-from conftest import api_headers
+from conftest import actor_headers, api_headers
 from factories import queue_steps, recall_step, submit_step
 
 SAMPLE_BILLS = Path(__file__).resolve().parent.parent / "samples" / "bills"
@@ -47,7 +47,7 @@ def test_nfr03_datetimes_are_utc(db_session):
     assert abs((reloaded.created_at - now).total_seconds()) < 5
 
 
-def test_nfr04_end_to_end_under_ten_seconds(api):
+def test_nfr04_end_to_end_under_ten_seconds(api, db_session):
     """The fake-LLM upload -> letter journey, entirely over HTTP, completes in under 10
     seconds (measured with time.perf_counter). (NFR-04)"""
     start = time.perf_counter()
@@ -80,8 +80,11 @@ def test_nfr04_end_to_end_under_ten_seconds(api):
     assert r.status_code == 201
     policy_id = r.json()["policy"]["id"]
 
+    uploader = actor_headers(api, db_session, "uploader-1", role="uploader")
+    reviewer = actor_headers(api, db_session, "reviewer-1", role="reviewer")
+
     bill = json.loads((SAMPLE_BILLS / "clean_bill.json").read_text())
-    r = api.post("/cases", headers=api_headers("uploader-1"), json={"policy_id": policy_id, "bill": bill})
+    r = api.post("/cases", headers=uploader, json={"policy_id": policy_id, "bill": bill})
     assert r.status_code == 201
     case_id = r.json()["id"]
     assert r.json()["status"] == "extracted"
@@ -90,7 +93,7 @@ def test_nfr04_end_to_end_under_ten_seconds(api):
     failing.time_out()
     failing.time_out()
     api.app.state.provider = failing
-    r = api.post(f"/cases/{case_id}/analyse", headers=api_headers("uploader-1"))
+    r = api.post(f"/cases/{case_id}/analyse", headers=uploader)
     assert r.status_code == 503  # AI-06, folded into this same timed run
 
     r = api.get(f"/cases/{case_id}/findings", headers=api_headers())
@@ -100,13 +103,13 @@ def test_nfr04_end_to_end_under_ten_seconds(api):
     fake = FakeProvider()
     queue_steps(fake, recall_step(), submit_step(finding_ids))
     api.app.state.provider = fake
-    r = api.post(f"/cases/{case_id}/analyse", headers=api_headers("uploader-1"))
+    r = api.post(f"/cases/{case_id}/analyse", headers=uploader)
     assert r.status_code == 200
     assert r.json()["case"]["status"] == "analysed"
 
     for finding_id in finding_ids:
         r = api.post(
-            f"/findings/{finding_id}/review", headers=api_headers("reviewer-1"),
+            f"/findings/{finding_id}/review", headers=reviewer,
             json={"action": "approve"},
         )
         assert r.status_code == 200
@@ -114,7 +117,7 @@ def test_nfr04_end_to_end_under_ten_seconds(api):
     r = api.get(f"/cases/{case_id}", headers=api_headers())
     assert r.json()["case"]["status"] == "approved"
 
-    r = api.post(f"/cases/{case_id}/letter", headers=api_headers("reviewer-1"))
+    r = api.post(f"/cases/{case_id}/letter", headers=reviewer)
     assert r.status_code == 201
     masked_content = r.json()["content"]
     assert "[PATIENT]" in masked_content

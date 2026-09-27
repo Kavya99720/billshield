@@ -13,9 +13,20 @@ from app.letters import render_for_view, render_letter
 from app.llm import DATA_ONLY_RULE, PHI_GUARD_BLOCKED, FakeProvider, LLMError, call_llm
 from app.masking import dates_to_day_offsets, load_identity, mask_text, scan
 from app.models import Case, CaseIdentity, Finding, Letter
-from app.rules import INJECTION_PATTERNS, run_all_rules
-from conftest import api_headers
-from factories import line, line_id, make_case, make_policy, make_rate_table, of_type, queue_steps
+from app.rules import INJECTION_PATTERNS, current_findings, run_all_rules
+from app import accounts
+from conftest import actor_headers, api_headers, login, make_account
+from factories import (
+    analyse_success,
+    line,
+    line_id,
+    make_case,
+    make_policy,
+    make_rate_table,
+    of_type,
+    queue_steps,
+    svc_case,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SPEC = REPO_ROOT / "docs" / "SPEC.md"
@@ -420,17 +431,14 @@ def test_sec11_case_identity_readers_only():
     assert attr_accesses == []
 
 
-def test_sec01_write_requires_api_key(api):
-    """Every §12 write endpoint requires the API key (401 if missing/wrong); with a valid
-    key, a missing/blank X-Actor-Id is 400; with neither header, the key check fires
-    first (401). Read endpoints require the key too. Invalid input is 400 and never
-    echoes the submitted text back. (SEC-01)"""
-    write_endpoints = [
-        ("post", "/cases", {"policy_id": 1, "bill": {}}),
-        ("post", "/cases/1/lines/1/correct", {"reason": "x"}),
-        ("post", "/cases/1/analyse", None),
-        ("post", "/findings/1/review", {"action": "approve"}),
-        ("post", "/cases/1/letter", None),
+def test_sec01_write_requires_api_key(api, db_session):
+    """The two /admin/* endpoints still require the API key (401 if missing/wrong); with
+    a valid key, a missing/blank X-Actor-Id is 400. Every other write (POST /cases,
+    line correction, /analyse, POST /letter, /findings/{id}/review) accepts a session
+    only — the API key is refused with 401 even with a valid X-Actor-Id (SEC-21; see
+    also SEC-14 for /review specifically). Read endpoints accept a session or the key.
+    Invalid input is 400 and never echoes the submitted text back. (SEC-01, revised)"""
+    admin_write_endpoints = [
         (
             "post", "/admin/rate-tables",
             {
@@ -443,24 +451,313 @@ def test_sec01_write_requires_api_key(api):
             {"text": "# x", "scheme": "PRIVATE", "source_file": "x.md", "effective_from": "2026-01-01"},
         ),
     ]
-
-    for method, path, body in write_endpoints:
+    for method, path, body in admin_write_endpoints:
         call = getattr(api, method)
-
         assert call(path, json=body).status_code == 401, path  # no headers at all
         assert call(path, headers={"X-API-Key": "wrong-key"}, json=body).status_code == 401, path
         assert call(path, headers=api_headers(), json=body).status_code == 400, path  # key ok, no actor
         assert call(path, headers=api_headers(actor="  "), json=body).status_code == 400, path  # blank actor
 
-    # read endpoints require the key too
+    # Session-only writes: the API key + X-Actor-Id path is refused (SEC-21). On
+    # /findings/{id}/review specifically, the X-Actor-Id header itself is rejected with
+    # 400 before the session is even checked (SEC-13) — covered separately below.
+    session_only_endpoints = [
+        ("post", "/cases", {"policy_id": 1, "bill": {}}),
+        ("post", "/cases/1/lines/1/correct", {"reason": "x"}),
+        ("post", "/cases/1/analyse", None),
+        ("post", "/cases/1/letter", None),
+    ]
+    for method, path, body in session_only_endpoints:
+        call = getattr(api, method)
+        assert call(path, json=body).status_code == 401, path  # no auth at all
+        assert call(path, headers=api_headers("uploader-1"), json=body).status_code == 401, path  # key + actor refused
+    assert api.post("/findings/1/review", json={"action": "approve"}).status_code == 401  # no auth at all
+    r = api.post("/findings/1/review", headers=api_headers("uploader-1"), json={"action": "approve"})
+    assert r.status_code == 400  # X-Actor-Id present -> 400 (SEC-13), key path never reached
+
+    # read endpoints require a session or the key
     assert api.get("/cases/1").status_code == 401
     assert api.get("/cases/1/findings").status_code == 401
     assert api.get("/cases/1/letter").status_code == 401
     assert api.get("/review-queue").status_code == 401
+    assert api.get("/cases/1", headers=api_headers()).status_code == 404  # key alone is enough to read
 
     # invalid input is 400, and the response body never echoes submitted text
-    r = api.post(
-        "/cases", headers=api_headers("uploader-1"), json={"policy_id": "SECRET_MARKER_TEXT"},
-    )
+    uploader = actor_headers(api, db_session, "uploader-1", role="uploader")
+    r = api.post("/cases", headers=uploader, json={"policy_id": "SECRET_MARKER_TEXT"})
     assert r.status_code == 400
     assert "SECRET_MARKER_TEXT" not in r.text
+
+
+def test_sec21_key_path_cannot_write_cases(api, db_session):
+    """The API key + X-Actor-Id path is refused with 401 on POST /cases even with a
+    perfectly well-formed body and a real, existing reviewer's username as the actor —
+    it is not merely that the body/actor is invalid, the auth method itself is not
+    accepted on this route any more. (SEC-21)"""
+    make_account(db_session, "uploader-1", role="uploader")
+    policy = make_policy(db_session, scheme="PRIVATE")
+    bill = {
+        "header": {
+            "scheme": "PRIVATE", "admission_date": "2026-01-01", "discharge_date": "2026-01-02",
+            "bill_total_paise": 1000, "package_code": None,
+        },
+        "lines": [
+            {
+                "line_no": 1, "description": "Consultation", "code": None, "quantity": 1,
+                "rate_paise": 1000, "amount_paise": 1000, "service_date": "2026-01-01", "section": None,
+            },
+        ],
+    }
+    r = api.post(
+        "/cases", headers=api_headers("uploader-1"), json={"policy_id": policy.id, "bill": bill},
+    )
+    assert r.status_code == 401
+
+
+# ---------------------------------------------------------------- FR-32-FR-34, SEC-12-SEC-20
+
+
+def _reviewed_case(db_session):
+    """A case with exactly one proposed finding, ready to be approved/rejected. (helper)"""
+    make_rate_table(db_session, scheme="PRIVATE", entries=[{"code": "PROC1", "amount_paise": 100_000}])
+    policy = make_policy(db_session, scheme="PRIVATE")
+    case = svc_case(db_session, policy, [line("Consultation", 150_000, code="PROC1")])
+    case = analyse_success(db_session, case)
+    [finding] = current_findings(db_session, case.id)
+    return case, finding
+
+
+def test_fr32_login_sets_signed_session_cookie(api, db_session):
+    """POST /auth/login authenticates against reviewers and, on success, returns a
+    MeOut body plus a Set-Cookie for the signed session; on failure it returns 401.
+    (FR-32)"""
+    _, password = make_account(db_session, "login-user-1", role="reviewer")
+
+    bad = api.post("/auth/login", json={"username": "login-user-1", "password": "wrong-password"})
+    assert bad.status_code == 401
+
+    r = api.post("/auth/login", json={"username": "login-user-1", "password": password})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["username"] == "login-user-1"
+    assert body["role"] == "reviewer"
+    assert "csrf_token" in body and body["csrf_token"]
+    assert r.cookies.get(accounts.COOKIE_NAME)
+
+
+def test_fr33_logout_revokes_session(api, db_session):
+    """POST /auth/logout revokes the session server-side (a second use of the same
+    cookie is then 401) and clears the cookie. (FR-33)"""
+    _, password = make_account(db_session, "logout-user-1", role="reviewer")
+    headers = login(api, "logout-user-1", password)
+
+    me_before = api.get("/auth/me", headers=headers)
+    assert me_before.status_code == 200
+
+    r = api.post("/auth/logout", headers=headers)
+    assert r.status_code == 204
+
+    me_after = api.get("/auth/me", headers=headers)
+    assert me_after.status_code == 401
+
+
+def test_fr34_auth_me_returns_current_reviewer(api, db_session):
+    """GET /auth/me returns the signed-in reviewer's identity and a csrf_token when the
+    session is valid, else 401. (FR-34)"""
+    assert api.get("/auth/me").status_code == 401  # no cookie at all
+
+    _, password = make_account(db_session, "me-user-1", role="uploader")
+    headers = login(api, "me-user-1", password)
+    r = api.get("/auth/me", headers=headers)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["username"] == "me-user-1"
+    assert body["role"] == "uploader"
+    assert body["display_name"]
+    assert "expires_at" in body
+
+
+def test_sec12_review_without_session_returns_401(api, db_session):
+    """POST /findings/{id}/review with no session cookie at all — including with a
+    valid API key and no cookie — returns 401. (SEC-12)"""
+    _case, finding = _reviewed_case(db_session)
+
+    r = api.post(f"/findings/{finding.id}/review", json={"action": "approve"})
+    assert r.status_code == 401
+
+    r = api.post(f"/findings/{finding.id}/review", headers=api_headers(), json={"action": "approve"})
+    assert r.status_code == 401
+
+
+def test_sec13_review_with_x_actor_id_returns_400(api, db_session):
+    """POST /findings/{id}/review carrying X-Actor-Id returns 400, whether or not a
+    valid session is also present. (SEC-13)"""
+    _case, finding = _reviewed_case(db_session)
+    reviewer = actor_headers(api, db_session, "sec13-reviewer", role="reviewer")
+
+    r = api.post(
+        f"/findings/{finding.id}/review", headers={"X-Actor-Id": "someone"}, json={"action": "approve"},
+    )
+    assert r.status_code == 400
+
+    with_session_and_actor = {**reviewer, "X-Actor-Id": "someone"}
+    r = api.post(f"/findings/{finding.id}/review", headers=with_session_and_actor, json={"action": "approve"})
+    assert r.status_code == 400
+
+
+def test_sec14_api_key_alone_cannot_review(api, db_session):
+    """The API key (with or without X-Actor-Id) can never approve or reject a finding —
+    only a session is accepted. (SEC-14)"""
+    _case, finding = _reviewed_case(db_session)
+
+    r = api.post(f"/findings/{finding.id}/review", headers=api_headers(), json={"action": "approve"})
+    assert r.status_code == 401
+
+    r = api.post(f"/findings/{finding.id}/review", headers=api_headers("reviewer-1"), json={"action": "approve"})
+    assert r.status_code == 400  # X-Actor-Id present -> 400 before the key is even considered
+
+
+def test_sec15_four_eyes_uses_session_actor(api, db_session):
+    """The four-eyes check compares the session's username to cases.uploaded_by (403 on
+    a match); a non-`reviewer` role also gets 403; and a case whose uploaded_by is not a
+    known reviewers.username is refused with 403 "uploader unknown" rather than allowed.
+    (SEC-15)"""
+    case, finding = _reviewed_case(db_session)  # uploaded_by defaults to "uploader-1"
+    uploader_headers = actor_headers(api, db_session, "uploader-1", role="uploader")
+    r = api.post(f"/findings/{finding.id}/review", headers=uploader_headers, json={"action": "approve"})
+    assert r.status_code == 403  # the uploader cannot review their own case
+
+    other_uploader = actor_headers(api, db_session, "sec15-uploader", role="uploader")
+    r = api.post(f"/findings/{finding.id}/review", headers=other_uploader, json={"action": "approve"})
+    assert r.status_code == 403  # role uploader, not reviewer
+
+    make_rate_table(db_session, scheme="PRIVATE", entries=[{"code": "PROC2", "amount_paise": 100_000}])
+    policy = make_policy(db_session, scheme="PRIVATE")
+    unknown_case = svc_case(
+        db_session, policy, [line("Consultation", 150_000, code="PROC2")], uploaded_by="ghost-uploader",
+    )
+    unknown_case = analyse_success(db_session, unknown_case, actor_id="ghost-uploader")
+    [unknown_finding] = current_findings(db_session, unknown_case.id)
+    reviewer = actor_headers(api, db_session, "sec15-reviewer", role="reviewer")
+    r = api.post(f"/findings/{unknown_finding.id}/review", headers=reviewer, json={"action": "approve"})
+    assert r.status_code == 403
+    assert "uploader unknown" in r.json()["detail"]
+
+
+def test_sec16_session_cookie_signed_httponly_strict_expiring(api, db_session):
+    """The session cookie is signed, httpOnly, SameSite=Strict; a tampered or expired
+    cookie is 401. (SEC-16)"""
+    _, password = make_account(db_session, "sec16-user", role="reviewer")
+    r = api.post("/auth/login", json={"username": "sec16-user", "password": password})
+    set_cookie_header = r.headers.get("set-cookie", "")
+    assert "HttpOnly" in set_cookie_header
+    assert "SameSite=strict" in set_cookie_header.lower().replace("samesite=strict", "SameSite=strict") or "samesite=strict" in set_cookie_header.lower()
+
+    good_cookie = r.cookies.get(accounts.COOKIE_NAME)
+    tampered = good_cookie[:-1] + ("A" if good_cookie[-1] != "A" else "B")
+    r_bad = api.get("/auth/me", headers={"Cookie": f"{accounts.COOKIE_NAME}={tampered}"})
+    assert r_bad.status_code == 401
+
+    # An expired session (server-side row past expires_at) is also 401.
+    resolved = accounts.resolve_session(db_session, good_cookie)
+    assert resolved is not None
+    _reviewer, session_row, _raw_token = resolved
+    from datetime import timedelta
+
+    from app.db import utc_now
+    session_row.expires_at = utc_now() - timedelta(seconds=1)
+    db_session.commit()
+    r_expired = api.get("/auth/me", headers={"Cookie": f"{accounts.COOKIE_NAME}={good_cookie}"})
+    assert r_expired.status_code == 401
+
+
+def test_sec17_state_change_without_csrf_returns_403(api, db_session):
+    """Every state-changing session-authenticated request requires X-CSRF-Token; a
+    missing or wrong value is 403. (SEC-17)"""
+    _, password = make_account(db_session, "sec17-user", role="uploader")
+    r = api.post("/auth/login", json={"username": "sec17-user", "password": password})
+    cookie = r.cookies.get(accounts.COOKIE_NAME)
+    cookie_header = {"Cookie": f"{accounts.COOKIE_NAME}={cookie}"}
+
+    resp = api.post("/cases", headers=cookie_header, json={"policy_id": 1, "bill": {}})
+    assert resp.status_code == 403  # no X-CSRF-Token at all
+
+    resp = api.post(
+        "/cases", headers={**cookie_header, "X-CSRF-Token": "wrong-token"}, json={"policy_id": 1, "bill": {}},
+    )
+    assert resp.status_code == 403
+
+
+def test_sec18_login_error_does_not_reveal_username(api, db_session):
+    """A failed login returns an identical 401 body whether the username is unknown,
+    the password is wrong, or the account is inactive. (SEC-18)"""
+    _, password = make_account(db_session, "sec18-active-user", role="reviewer")
+    make_account(db_session, "sec18-inactive-user", role="reviewer", active=False)
+
+    unknown = api.post("/auth/login", json={"username": "no-such-user", "password": "whatever"})
+    wrong_password = api.post("/auth/login", json={"username": "sec18-active-user", "password": "wrong"})
+    inactive = api.post("/auth/login", json={"username": "sec18-inactive-user", "password": "whatever"})
+
+    assert unknown.status_code == wrong_password.status_code == inactive.status_code == 401
+    assert unknown.json() == wrong_password.json() == inactive.json()
+
+
+def test_sec19_login_lockout_returns_429(api, db_session, monkeypatch):
+    """LOGIN_MAX_FAILURES failures within LOGIN_WINDOW_MINUTES locks the username out
+    with 429 (Retry-After header present) — including a subsequent correct password —
+    until the window elapses; unknown usernames are limited identically. (SEC-19)"""
+    monkeypatch.setenv("LOGIN_MAX_FAILURES", "3")
+    _, password = make_account(db_session, "sec19-user", role="reviewer")
+
+    for _ in range(3):
+        r = api.post("/auth/login", json={"username": "sec19-user", "password": "wrong"})
+        assert r.status_code == 401
+
+    locked = api.post("/auth/login", json={"username": "sec19-user", "password": password})
+    assert locked.status_code == 429
+    assert "Retry-After" in locked.headers
+
+    for _ in range(3):
+        r = api.post("/auth/login", json={"username": "unknown-sec19-user", "password": "whatever"})
+        assert r.status_code == 401
+    locked_unknown = api.post("/auth/login", json={"username": "unknown-sec19-user", "password": "whatever"})
+    assert locked_unknown.status_code == 429
+
+
+def test_sec20_passwords_hashed_and_seeded_from_env(tmp_path, monkeypatch):
+    """scripts/seed_reviewers.py refuses to run with an unset or under-12-character
+    seed password, reads passwords only from SEED_PASSWORD_* env vars, and stores only
+    a scrypt hash — never a plaintext password. (SEC-20)"""
+    import importlib
+
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db import init_db, make_engine
+    from app.models import Reviewer
+    from scripts import seed_reviewers
+
+    importlib.reload(seed_reviewers)
+
+    db_url = f"sqlite:///{tmp_path / 'seed_test.db'}"
+    engine = make_engine(db_url)
+    init_db(engine)
+    session = sessionmaker(bind=engine)()
+
+    monkeypatch.delenv("SEED_PASSWORD_REVIEWER_1", raising=False)
+    monkeypatch.setenv("SEED_PASSWORD_REVIEWER_2", "also-a-long-enough-password")
+    monkeypatch.setenv("SEED_PASSWORD_UPLOADER_1", "also-a-long-enough-password")
+    with pytest.raises(seed_reviewers.SeedPasswordInvalid):
+        seed_reviewers.seed(session)
+
+    monkeypatch.setenv("SEED_PASSWORD_REVIEWER_1", "short")  # < 12 chars
+    with pytest.raises(seed_reviewers.SeedPasswordInvalid):
+        seed_reviewers.seed(session)
+
+    monkeypatch.setenv("SEED_PASSWORD_REVIEWER_1", "a-long-enough-synthetic-password")
+    seed_reviewers.seed(session)
+
+    reviewer = session.execute(
+        __import__("sqlalchemy").select(Reviewer).where(Reviewer.username == "reviewer-1")
+    ).scalar_one()
+    assert reviewer.password_hash.startswith("scrypt$")
+    assert "a-long-enough-synthetic-password" not in reviewer.password_hash

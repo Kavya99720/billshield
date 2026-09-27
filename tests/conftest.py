@@ -85,3 +85,39 @@ def login(api, username: str, password: str) -> dict:
     cookie = r.cookies.get(accounts.COOKIE_NAME)
     assert cookie, "login did not set the session cookie"
     return {"Cookie": f"{accounts.COOKIE_NAME}={cookie}", "X-CSRF-Token": csrf}
+
+
+_COMMON_ACTORS = (
+    ("uploader-1", "uploader"), ("uploader-2", "uploader"),
+    ("reviewer-1", "reviewer"), ("reviewer-2", "reviewer"),
+    ("admin-1", "admin"),
+)
+
+
+@pytest.fixture(autouse=True)
+def _seed_common_actors(request, monkeypatch):
+    """Auto-creates the synthetic actor usernames used as literal strings throughout the
+    suite (uploader-1, reviewer-1, ...) as real `reviewers` rows, so
+    services.review_finding's "uploader must be a known reviewer" check (SEC-15) doesn't
+    require every pre-existing test to build its own account. Only runs for tests that
+    use the database; a no-DB unit test seeds nothing. Cheapens scrypt cost unconditionally
+    here (not only inside the `api` fixture) so a db_session-only test isn't slowed down
+    by 5 expensive-parameter hashes."""
+    if "db_session" not in request.fixturenames and "api" not in request.fixturenames:
+        return
+    monkeypatch.setattr(accounts, "SCRYPT_N", 2**10)
+    monkeypatch.setattr(accounts, "SCRYPT_R", 4)
+    monkeypatch.setattr(accounts, "SCRYPT_P", 1)
+    db = request.getfixturevalue("db_session") if "db_session" in request.fixturenames else request.getfixturevalue("api").app.state.session_factory()
+    for username, role in _COMMON_ACTORS:
+        accounts.upsert_reviewer(db, username, f"Synthetic {username}", secrets.token_urlsafe(16), role, actor_id="test-setup")
+    db.commit()
+
+
+def actor_headers(api, db_session, username: str, role: str = "reviewer") -> dict:
+    """Creates/resets `username` as a reviewer account (role defaults to "reviewer") and
+    logs in, returning session+CSRF headers. For tests exercising the now session-only
+    write routes (POST /cases, line correction, /analyse, POST /letter,
+    POST /findings/{id}/review) in place of the old api_headers(actor) (SEC-21)."""
+    _, password = make_account(db_session, username, role=role)
+    return login(api, username, password)

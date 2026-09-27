@@ -23,7 +23,7 @@ from app.rules import (
     letter_total,
     run_all_rules,
 )
-from conftest import api_headers
+from conftest import actor_headers, api_headers
 from factories import (
     ADMISSION,
     DAY2,
@@ -527,18 +527,19 @@ def test_fr31_summary_card_matches_fr16_total(db_session, api):
             line("Unrecognised device fee", 30_000),
         ],
     )
+    uploader = actor_headers(api, db_session, "uploader-1", role="uploader")
     forced_fail = FakeProvider()
     forced_fail.time_out()
     forced_fail.time_out()
     api.app.state.provider = forced_fail
-    r_partial = api.post(f"/cases/{case.id}/analyse", headers=api_headers("uploader-1"))
+    r_partial = api.post(f"/cases/{case.id}/analyse", headers=uploader)
     assert r_partial.status_code == 503  # AI-06: rules findings already computed and committed
 
     finding_ids = [f["id"] for f in api.get(f"/cases/{case.id}", headers=api_headers()).json()["findings"]]
     ok = FakeProvider()
     queue_steps(ok, recall_step(), submit_step(finding_ids))
     api.app.state.provider = ok
-    r_analyse = api.post(f"/cases/{case.id}/analyse", headers=api_headers("uploader-1"))
+    r_analyse = api.post(f"/cases/{case.id}/analyse", headers=uploader)
     assert r_analyse.status_code == 200
     expected = compute_totals(db_session, case.id)
     assert r_analyse.json()["totals"]["headline_paise"] == expected.headline_paise > 0
@@ -1224,31 +1225,33 @@ def test_fr29_invalid_transition_returns_409(db_session, api):
         services.set_finding_status(db_session, finding, "rejected", "reviewer-1")  # approved -> rejected
 
     # Same violations, over HTTP: every one returns 409 (FR-29, §12).
-    r = api.post(f"/cases/{mismatch.id}/analyse", headers=api_headers("uploader-1"))
+    uploader = actor_headers(api, db_session, "uploader-1", role="uploader")
+    reviewer = actor_headers(api, db_session, "reviewer-1", role="reviewer")
+    r = api.post(f"/cases/{mismatch.id}/analyse", headers=uploader)
     assert r.status_code == 409
 
     r = api.post(
-        f"/findings/{finding.id}/review", headers=api_headers("reviewer-1"), json={"action": "approve"},
+        f"/findings/{finding.id}/review", headers=reviewer, json={"action": "approve"},
     )
     assert r.status_code == 409  # already approved
 
     r = api.post(
-        f"/findings/{f2.id}/review", headers=api_headers("reviewer-1"), json={"action": "approve"},
+        f"/findings/{f2.id}/review", headers=reviewer, json={"action": "approve"},
     )
     assert r.status_code == 409  # superseded, not proposed
 
-    r = api.post(f"/cases/{letter_case.id}/letter", headers=api_headers("reviewer-1"))
+    r = api.post(f"/cases/{letter_case.id}/letter", headers=reviewer)
     assert r.status_code == 409  # not approved yet
 
     # Plus 403 (four-eyes) and 404 (unknown ids), the other §12 error codes for these routes.
     r = api.post(
-        f"/findings/{f2.id}/review", headers=api_headers("uploader-1"), json={"action": "approve"},
+        f"/findings/{f2.id}/review", headers=uploader, json={"action": "approve"},
     )
     assert r.status_code == 403
 
     assert api.get("/cases/999999", headers=api_headers()).status_code == 404
     assert (
-        api.post("/findings/999999/review", headers=api_headers("reviewer-1"), json={"action": "approve"}).status_code
+        api.post("/findings/999999/review", headers=reviewer, json={"action": "approve"}).status_code
         == 404
     )
     assert api.get("/cases/999999/letter", headers=api_headers()).status_code == 404

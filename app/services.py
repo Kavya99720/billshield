@@ -46,6 +46,7 @@ from app.models import (
     RateEntry,
     RateTable,
     Review,
+    Reviewer,
 )
 from app.rag import chunk_policy
 
@@ -391,9 +392,15 @@ def review_finding(
     actor_id: str,
 ) -> tuple[Finding, Review]:
     """Approve or reject a finding, subject to the four-eyes rule. A reject writes its
-    reason to agent_memory, masked. (FR-17, FR-18, §2)"""
+    reason to agent_memory, masked. (FR-17, FR-18, §2, SEC-15)"""
     finding = _get_finding(db, finding_id)
     case = db.get(Case, finding.case_id)
+
+    uploader = db.execute(select(Reviewer).where(Reviewer.username == case.uploaded_by)).scalar_one_or_none()
+    if uploader is None:
+        write_audit(db, "case", case.id, "four_eyes_denied", actor_id, None, {"finding_id": finding.id})
+        db.commit()
+        raise Forbidden("uploader unknown")
 
     if actor_id == case.uploaded_by:
         write_audit(db, "case", case.id, "four_eyes_denied", actor_id, None, {"finding_id": finding.id})

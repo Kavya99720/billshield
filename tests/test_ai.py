@@ -14,7 +14,7 @@ from app.llm import (
 )
 from app.models import CaseIdentity, Finding
 from app.rules import current_findings, run_all_rules
-from conftest import api_headers
+from conftest import actor_headers, api_headers
 from factories import (
     line,
     make_case,
@@ -258,7 +258,8 @@ def test_ai06_agent_failure_response_shape(db_session, api):
             },
         ],
     }
-    r = api.post("/cases", headers=api_headers("uploader-1"), json={"policy_id": policy.id, "bill": bill})
+    uploader = actor_headers(api, db_session, "uploader-1", role="uploader")
+    r = api.post("/cases", headers=uploader, json={"policy_id": policy.id, "bill": bill})
     assert r.status_code == 201
     case_id = r.json()["id"]
 
@@ -266,7 +267,7 @@ def test_ai06_agent_failure_response_shape(db_session, api):
     failing.time_out()
     failing.time_out()
     api.app.state.provider = failing
-    r = api.post(f"/cases/{case_id}/analyse", headers=api_headers("uploader-1"))
+    r = api.post(f"/cases/{case_id}/analyse", headers=uploader)
     assert r.status_code == 503
     body = r.json()
     assert set(body) == {"detail", "case_id"}
@@ -281,9 +282,9 @@ def test_ai06_agent_failure_response_shape(db_session, api):
     fake = FakeProvider()
     queue_steps(fake, recall_step(), submit_step([f["id"] for f in findings]))
     api.app.state.provider = fake
-    r = api.post(f"/cases/{case_id}/analyse", headers=api_headers("uploader-1"))
+    r = api.post(f"/cases/{case_id}/analyse", headers=uploader)
     assert r.status_code == 200
     assert r.json()["case"]["status"] == "analysed"
 
-    r = api.post(f"/cases/{case_id}/analyse", headers=api_headers("uploader-1"))
+    r = api.post(f"/cases/{case_id}/analyse", headers=uploader)
     assert r.status_code == 409
