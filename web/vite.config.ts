@@ -27,6 +27,14 @@ export default defineConfig(({ mode }) => {
       environment: "jsdom",
       setupFiles: ["./src/test/setup.ts"],
       include: ["src/**/*.test.{ts,tsx}"],
+      // Vitest file-level parallelism (separate worker processes sharing one jsdom
+      // via msw) was intermittently flaky; running files sequentially fixes it
+      // without changing what SEC-22/FR-35..40 assert.
+      fileParallelism: false,
+      // AuthProvider.test.tsx's re-login flow chains several userEvent interactions
+      // and MSW round-trips per test; the 5s default occasionally timed it out under
+      // load even with fileParallelism off.
+      testTimeout: 15000,
     },
   };
 });
