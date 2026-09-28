@@ -23,9 +23,9 @@ See [`docs/POLICY.md`](docs/POLICY.md) for the binding safety, PHI and money rul
    plain Python (`app/rules.py`), never by a model; an LLM only narrates *why* a
    deterministic finding was raised, in plain English, and never sets its own
    confidence.
-5. **Approve** — a human reviewer approves or rejects every finding in the browser or
-   the Streamlit UI. The person who uploaded a case can never review its own findings
-   (the "four-eyes rule").
+5. **Approve** — a human reviewer approves or rejects every finding in the browser
+   (`web/`, the primary UI) or the Streamlit fallback UI. The person who uploaded a
+   case can never review its own findings (the "four-eyes rule").
 6. **Draft a letter** from the approved findings. BillShield never sends it — a human
    reads it, edits it if needed, and sends it themselves.
 
@@ -67,22 +67,17 @@ Run the API:
 python -m uvicorn app.main:app --reload
 ```
 
-Run the Streamlit demo UI (talks to the API over HTTP, on its own):
-
-```bash
-streamlit run ui/app.py
-```
-
 Run the backend tests (offline, fake LLM only — `NFR-02`):
 
 ```bash
 python -m pytest -q
 ```
 
-### Web frontend (React, `web/`)
+### Web frontend (React, `web/`) — the primary UI
 
-A browser UI covering login, the review queue, case detail, approving/rejecting a
-finding, and the draft letter view (`FR-35`, `FR-36`, `FR-37`).
+A browser UI covering login, uploading a bill, running/retrying analysis, correcting a
+bill line, the review queue, case detail, approving/rejecting a finding, and the draft
+letter view (`FR-35`–`FR-40`).
 
 ```bash
 cd web
@@ -105,6 +100,16 @@ npm run e2e                           # Playwright end-to-end test (NFR-08)
 The Playwright test runs against its own throwaway backend and database — see
 [`web/README.md`](web/README.md) for details; it never touches your `billshield.db`
 or `.env`.
+
+### Streamlit fallback UI
+
+```bash
+streamlit run ui/app.py
+```
+
+The original demo UI (talks to the API over HTTP, on its own). It stays as a fallback
+now that `web/` covers the same upload → analyse → review → letter flow (`FR-30`); it
+receives no new features.
 
 ## Architecture, in brief
 
@@ -141,7 +146,8 @@ A few of the security/process rules that show up throughout the code, in plain t
 | `SEC-21` | Uploading a case, correcting a line, running analysis, and generating a letter all require a real reviewer session too — an API key can no longer fake any of these. |
 | `SEC-22` | The web frontend never renders raw HTML from bill/policy/citation text, and never writes a security token to browser storage. |
 | `FR-35`–`FR-37` | What the browser UI (`web/`) can do: sign in, see the review queue and a case's findings, approve/reject a finding, and view/generate the draft letter. |
-| `NFR-08` | One automated browser test exercises the approve/reject and letter flow against its own disposable test backend — never real data. |
+| `FR-38`–`FR-40` | The browser UI can also upload a bill, run/retry analysis, and correct a bill line — the same flows Streamlit has always had. |
+| `NFR-08` | One automated browser test drives upload, analysis, the approve/reject and letter flow, and a mid-session re-login as a different user, against its own disposable test backend — never real data. |
 
 See [`docs/SPEC.md`](docs/SPEC.md) §2–§12 for the authoritative definitions, and
 [`docs/POLICY.md`](docs/POLICY.md) for the rules these requirements exist to enforce.
@@ -156,8 +162,9 @@ the draft letter view here)_
 ```
 app/            FastAPI backend: routes, rules, extraction, masking, RAG, the agent, letters
 mcp_server.py   Read-only MCP server (stdio) for an external AI client
-ui/             Streamlit demo UI
-web/            React frontend: login, cases, case detail, review actions, letter view
+ui/             Streamlit fallback UI
+web/            React frontend (primary UI): login, upload, analyse, line correction,
+                cases, case detail, review actions, letter view
 scripts/        Data loading and account-seeding utilities
 samples/        Synthetic bills, reference rate tables/policies, and attack samples
 evals/          Real-LLM golden-set evaluation runner
