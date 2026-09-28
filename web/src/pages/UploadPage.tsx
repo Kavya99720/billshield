@@ -85,7 +85,7 @@ export function UploadPage() {
         <p>No policies loaded yet. Ask an admin to load one via POST /admin/policies.</p>
       ) : (
         <form onSubmit={(e) => void handleSubmit(e)}>
-          <div>
+          <div className="field">
             <label htmlFor="upload-policy">Policy / scheme</label>
             <select
               id="upload-policy"
@@ -100,14 +100,18 @@ export function UploadPage() {
               ))}
             </select>
           </div>
-          <div>
+          <div className="field">
             <label htmlFor="upload-file">Bill file (.json or .pdf)</label>
             <input id="upload-file" type="file" accept=".json,.pdf" onChange={handleFileChange} />
           </div>
-          <button type="submit" disabled={uploadCase.isPending || policyId === null || !file}>
+          <button type="submit" className="btn btn-primary" disabled={uploadCase.isPending || policyId === null || !file}>
             Upload
           </button>
-          {localError && <p role="alert">{localError}</p>}
+          {localError && (
+            <p role="alert" className="alert">
+              {localError}
+            </p>
+          )}
           {uploadCase.isError && <ErrorMessage error={uploadCase.error} />}
         </form>
       )}

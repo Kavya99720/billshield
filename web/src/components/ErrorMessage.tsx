@@ -11,20 +11,24 @@ import { ApiError } from "../api/client";
 export function ErrorMessage({ error }: { error: unknown }) {
   if (error instanceof ApiError) {
     if (error.status === 401) return <Navigate to="/login" replace />;
-    if (error.status === 403) return <p role="alert">{error.detail}</p>;
+    if (error.status === 403) return <p role="alert" className="alert">{error.detail}</p>;
     if (error.status === 400 && error.fields && error.fields.length > 0) {
       return (
-        <p role="alert">
+        <p role="alert" className="alert">
           {error.detail} (fields: {error.fields.join(", ")})
         </p>
       );
     }
     return (
-      <p role="alert">
+      <p role="alert" className="alert">
         Request failed (status {error.status}): {error.detail}
       </p>
     );
   }
   const message = error instanceof Error ? error.message : String(error);
-  return <p role="alert">Unexpected error: {message}</p>;
+  return (
+    <p role="alert" className="alert">
+      Unexpected error: {message}
+    </p>
+  );
 }

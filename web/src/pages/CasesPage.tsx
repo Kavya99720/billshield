@@ -21,21 +21,23 @@ export function CasesPage() {
   return (
     <div>
       <h1>Review queue</h1>
-      <table>
-        <thead>
-          <tr>
-            <th>Patient ref</th>
-            <th>Scheme</th>
-            <th>Status</th>
-            <th>You may be overcharged</th>
-          </tr>
-        </thead>
-        <tbody>
-          {cases.map((c) => (
-            <CaseRow key={c.id} caseOut={c} />
-          ))}
-        </tbody>
-      </table>
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Patient ref</th>
+              <th>Scheme</th>
+              <th>Status</th>
+              <th className="num">You may be overcharged</th>
+            </tr>
+          </thead>
+          <tbody>
+            {cases.map((c) => (
+              <CaseRow key={c.id} caseOut={c} />
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }
@@ -50,7 +52,7 @@ function CaseRow({ caseOut }: { caseOut: CaseOut }) {
       </td>
       <td>{caseOut.scheme}</td>
       <td>{caseOut.status}</td>
-      <td>
+      <td className="num">
         {detail.isLoading && "…"}
         {detail.isError && "—"}
         {detail.data && formatPaise(detail.data.totals.headline_paise)}

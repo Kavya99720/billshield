@@ -32,35 +32,41 @@ export function LoginPage() {
   }
 
   return (
-    <div>
-      <h1>BillShield — Sign in</h1>
-      <form onSubmit={(e) => void handleSubmit(e)}>
-        <div>
-          <label htmlFor="username">Username</label>
-          <input
-            id="username"
-            name="username"
-            autoComplete="username"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-          />
-        </div>
-        <div>
-          <label htmlFor="password">Password</label>
-          <input
-            id="password"
-            name="password"
-            type="password"
-            autoComplete="current-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-          />
-        </div>
-        <button type="submit" disabled={submitting}>
-          Sign in
-        </button>
-      </form>
-      {error && <p role="alert">{error}</p>}
+    <div className="auth-page">
+      <div className="card">
+        <h1>BillShield — Sign in</h1>
+        <form onSubmit={(e) => void handleSubmit(e)}>
+          <div className="field">
+            <label htmlFor="username">Username</label>
+            <input
+              id="username"
+              name="username"
+              autoComplete="username"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="password">Password</label>
+            <input
+              id="password"
+              name="password"
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+          </div>
+          <button type="submit" className="btn btn-primary" disabled={submitting}>
+            Sign in
+          </button>
+        </form>
+        {error && (
+          <p role="alert" className="alert">
+            {error}
+          </p>
+        )}
+      </div>
     </div>
   );
 }

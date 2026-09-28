@@ -1,29 +1,32 @@
 import type { ReactNode } from "react";
-import { Link } from "react-router-dom";
+import { Link, NavLink } from "react-router-dom";
 import { useAuth } from "../auth/AuthProvider";
 
 export function Layout({ children }: { children: ReactNode }) {
   const { me, logout } = useAuth();
 
   return (
-    <div>
-      <header>
-        <Link to="/cases">BillShield</Link>
-        {" "}
-        <Link to="/cases">Cases</Link>
-        {" "}
-        <Link to="/upload">Upload</Link>
+    <div className="app-shell">
+      <header className="sidebar">
+        <Link className="brand" to="/cases">
+          BillShield
+        </Link>
+        <nav className="nav">
+          <NavLink to="/cases">Cases</NavLink>
+          <NavLink to="/upload">Upload</NavLink>
+        </nav>
         {me && (
-          <span>
-            {" "}
-            — Signed in as <strong>{me.display_name}</strong> ({me.role}){" "}
-            <button type="button" onClick={() => void logout()}>
+          <div className="sidebar-user">
+            <p>
+              Signed in as <strong>{me.display_name}</strong> ({me.role})
+            </p>
+            <button type="button" className="btn btn-secondary" onClick={() => void logout()}>
               Log out
             </button>
-          </span>
+          </div>
         )}
       </header>
-      <main>{children}</main>
+      <main className="content">{children}</main>
     </div>
   );
 }

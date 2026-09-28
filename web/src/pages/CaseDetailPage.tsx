@@ -45,7 +45,7 @@ export function CaseDetailPage() {
       <h1>
         Case {caseOut.id} — {caseOut.patient_ref}
       </h1>
-      <p>
+      <p className="case-meta">
         Scheme: {caseOut.scheme} · Status: {caseOut.status}
       </p>
 
@@ -59,15 +59,19 @@ export function CaseDetailPage() {
 
       {/* Every figure below is the API's totals.*_paise, formatted only -- never
           summed or recomputed here (FR-35, FR-31). */}
-      <h2>You may be overcharged {formatPaise(totals.headline_paise)}</h2>
-      <p>Possibly also {formatPaise(totals.possibly_also_paise)} — needs review</p>
-      <p>Estimated proportionate deduction: {formatPaise(totals.proportionate_deduction_paise)}</p>
-      <p>Itemisation requested: {formatPaise(totals.itemisation_paise)}</p>
-      <p>
-        not_checked: {totals.not_checked_count} items, {formatPaise(totals.not_checked_paise)}
-      </p>
+      <div className="totals card">
+        <h2>You may be overcharged {formatPaise(totals.headline_paise)}</h2>
+        <div className="totals-secondary">
+          <p>Possibly also {formatPaise(totals.possibly_also_paise)} — needs review</p>
+          <p>Estimated proportionate deduction: {formatPaise(totals.proportionate_deduction_paise)}</p>
+          <p>Itemisation requested: {formatPaise(totals.itemisation_paise)}</p>
+          <p>
+            not_checked: {totals.not_checked_count} items, {formatPaise(totals.not_checked_paise)}
+          </p>
+        </div>
+      </div>
 
-      <section aria-label="sure findings">
+      <section aria-label="sure findings" className="findings-group">
         <h3>Sure</h3>
         {sure.length === 0 ? (
           <p>None.</p>
@@ -76,7 +80,7 @@ export function CaseDetailPage() {
         )}
       </section>
 
-      <section aria-label="needs review findings">
+      <section aria-label="needs review findings" className="findings-group">
         <h3>Needs review</h3>
         {needsReview.length === 0 ? (
           <p>None.</p>
@@ -95,18 +99,25 @@ function FindingCard({ caseId, finding }: { caseId: number; finding: FindingOut 
     .filter(Boolean)
     .join(" / ");
 
+  const cardClass =
+    finding.type === "suspicious_instruction_in_document"
+      ? `finding finding-${finding.confidence} finding-alert`
+      : `finding finding-${finding.confidence}`;
+
   return (
-    <article>
+    <article className={cardClass}>
       {/* Every field here is plain JSX text -- never React's raw-HTML injection
           escape hatch (SEC-22). Citation and explanation text is untrusted document
           content. */}
-      <h4>{TYPE_LABELS[finding.type] ?? finding.type}</h4>
-      <p>{formatPaise(finding.amount_paise)}</p>
-      <p>
+      <div className="finding-header">
+        <h4>{TYPE_LABELS[finding.type] ?? finding.type}</h4>
+        <p className="finding-amount">{formatPaise(finding.amount_paise)}</p>
+      </div>
+      <p className={`finding-status finding-status-${finding.status}`}>
         {finding.confidence === "needs_review" ? "🟡 needs review" : "🟢 sure"} · status: {finding.status}
       </p>
       <p>{finding.explanation ?? "No AI explanation."}</p>
-      <p>
+      <p className="citation">
         Citation: {citation}
         {finding.citation_chunk ? ` / ${finding.citation_chunk}` : ""}
       </p>
@@ -145,23 +156,30 @@ function ReviewControls({ caseId, findingId }: { caseId: number; findingId: numb
   const trimmedReason = reason.trim();
 
   return (
-    <div>
-      {confirmingApprove ? (
-        <>
-          <button type="button" onClick={handleApproveClick} disabled={busy}>
-            Confirm approve
+    <div className="review-controls">
+      <div className="button-row">
+        {confirmingApprove ? (
+          <>
+            <button type="button" className="btn btn-primary" onClick={handleApproveClick} disabled={busy}>
+              Confirm approve
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setConfirmingApprove(false)}
+              disabled={busy}
+            >
+              Cancel
+            </button>
+          </>
+        ) : (
+          <button type="button" className="btn btn-primary" onClick={handleApproveClick} disabled={busy}>
+            Approve
           </button>
-          <button type="button" onClick={() => setConfirmingApprove(false)} disabled={busy}>
-            Cancel
-          </button>
-        </>
-      ) : (
-        <button type="button" onClick={handleApproveClick} disabled={busy}>
-          Approve
-        </button>
-      )}
+        )}
+      </div>
 
-      <div>
+      <div className="field">
         <label htmlFor={`reject-reason-${findingId}`}>Reject reason</label>
         <textarea
           id={`reject-reason-${findingId}`}
@@ -170,7 +188,12 @@ function ReviewControls({ caseId, findingId }: { caseId: number; findingId: numb
           disabled={busy}
           placeholder="Do not include patient names, IDs or other identifying details -- reasons are masked before storage, but keep them free of PHI as a matter of habit."
         />
-        <button type="button" onClick={() => submit("reject", trimmedReason)} disabled={busy || !trimmedReason}>
+        <button
+          type="button"
+          className="btn btn-danger"
+          onClick={() => submit("reject", trimmedReason)}
+          disabled={busy || !trimmedReason}
+        >
           Reject
         </button>
       </div>
@@ -195,6 +218,7 @@ function LetterSection({ caseId, status }: { caseId: number; status: string }) {
         <h3>Dispute letter</h3>
         <button
           type="button"
+          className="btn btn-primary"
           onClick={() => generateLetter.mutate(me?.csrf_token ?? "")}
           disabled={generateLetter.isPending}
         >
@@ -207,9 +231,9 @@ function LetterSection({ caseId, status }: { caseId: number; status: string }) {
 
   if (status === "letter_ready") {
     return (
-      <section aria-label="letter">
+      <section aria-label="letter" className="letter">
         <h3>Dispute letter</h3>
-        <p>Draft only — BillShield never sends this letter; you send it yourself.</p>
+        <p className="notice notice-info">Draft only — BillShield never sends this letter; you send it yourself.</p>
         {letter.isLoading && <p>Loading…</p>}
         {letter.isError && <ErrorMessage error={letter.error} />}
         {letter.data && <pre>{letter.data.content}</pre>}
@@ -234,15 +258,18 @@ function AnalyseSection({ caseId, status }: { caseId: number; status: CaseStatus
 
   return (
     <section aria-label="analyse">
-      {status === "analysis_partial" && <p>rules-only, no AI explanation</p>}
-      <button
-        type="button"
-        onClick={() => analyseCase.mutate(me?.csrf_token ?? "")}
-        disabled={analyseCase.isPending}
-      >
-        {status === "analysis_partial" ? "Retry analysis" : "Analyse"}
-      </button>
-      <p>This can take a few minutes.</p>
+      {status === "analysis_partial" && <p className="badge badge-partial">rules-only, no AI explanation</p>}
+      <div className="button-row">
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={() => analyseCase.mutate(me?.csrf_token ?? "")}
+          disabled={analyseCase.isPending}
+        >
+          {status === "analysis_partial" ? "Retry analysis" : "Analyse"}
+        </button>
+      </div>
+      <p className="notice notice-info">This can take a few minutes.</p>
       {analyseCase.isError && <ErrorMessage error={analyseCase.error} />}
     </section>
   );
@@ -301,14 +328,15 @@ function LineCorrectionSection({
   return (
     <section aria-label="line correction">
       <h3>Correct a line</h3>
+      <BillLinesTable billLines={billLines} />
       {SUPERSEDE_STATUSES.includes(status) && (
-        <p>
+        <p className="notice notice-warning">
           Submitting a correction here will supersede this run&apos;s proposed findings and start a new analysis
           run.
         </p>
       )}
       <form onSubmit={handleSubmit}>
-        <div>
+        <div className="field">
           <label htmlFor="correction-line">Line to correct</label>
           <select
             id="correction-line"
@@ -322,46 +350,91 @@ function LineCorrectionSection({
             ))}
           </select>
         </div>
-        {PAISE_FIELDS.map((f) => (
-          <div key={f}>
-            <label htmlFor={`correction-${f}`}>{f} (blank = unchanged)</label>
-            <input
-              id={`correction-${f}`}
-              value={fields[f]}
-              onChange={(e) => setFields((prev) => ({ ...prev, [f]: e.target.value }))}
-            />
-          </div>
-        ))}
-        <div>
+        <div className="form-grid">
+          {PAISE_FIELDS.map((f) => (
+            <div className="field" key={f}>
+              <label htmlFor={`correction-${f}`}>{f} (blank = unchanged)</label>
+              <input
+                id={`correction-${f}`}
+                value={fields[f]}
+                onChange={(e) => setFields((prev) => ({ ...prev, [f]: e.target.value }))}
+              />
+            </div>
+          ))}
+        </div>
+        <div className="field">
           <label htmlFor="correction-reason">Reason</label>
           <input id="correction-reason" value={reason} onChange={(e) => setReason(e.target.value)} />
         </div>
-        <button type="submit" disabled={!canSubmit || correctLine.isPending}>
+        <button type="submit" className="btn btn-primary" disabled={!canSubmit || correctLine.isPending}>
           Submit correction
         </button>
       </form>
       {gateReasons.length > 0 && (
-        <ul>
-          {gateReasons.map((r) => (
-            <li key={r}>{r}</li>
-          ))}
-        </ul>
+        <div className="notice notice-warning">
+          <ul>
+            {gateReasons.map((r) => (
+              <li key={r}>{r}</li>
+            ))}
+          </ul>
+        </div>
       )}
       {correctLine.isSuccess && (
-        <p>
+        <p className={correctLine.data.gate_passed ? "notice notice-success" : "notice notice-warning"}>
           {correctLine.data.gate_passed
             ? "Correction applied — the extraction gate now passes."
             : "Correction applied, but the gate still fails."}
         </p>
       )}
       {correctLine.isSuccess && !correctLine.data.gate_passed && correctLine.data.gate_reasons.length > 0 && (
-        <ul>
-          {correctLine.data.gate_reasons.map((r) => (
-            <li key={r}>{r}</li>
-          ))}
-        </ul>
+        <div className="notice notice-warning">
+          <ul>
+            {correctLine.data.gate_reasons.map((r) => (
+              <li key={r}>{r}</li>
+            ))}
+          </ul>
+        </div>
       )}
       {correctLine.isError && <ErrorMessage error={correctLine.error} />}
     </section>
+  );
+}
+
+// Display-only: lists the case's bill lines (FR-40) via the existing `formatPaise`
+// formatter. Never sums or edits an amount -- purely a read view of data the page
+// already fetched (FR-35).
+function BillLinesTable({ billLines }: { billLines: BillLineOut[] }) {
+  if (billLines.length === 0) return null;
+
+  return (
+    <div className="table-wrap">
+      <table className="data-table">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Description</th>
+            <th>Code</th>
+            <th className="num">Qty</th>
+            <th className="num">Rate</th>
+            <th className="num">Amount</th>
+          </tr>
+        </thead>
+        <tbody>
+          {billLines.map((line) => (
+            <tr key={line.id}>
+              <td>{line.line_no}</td>
+              <td>
+                {line.description}
+                {line.corrected ? " (corrected)" : ""}
+              </td>
+              <td>{line.code ?? "—"}</td>
+              <td className="num">{line.quantity}</td>
+              <td className="num">{formatPaise(line.rate_paise)}</td>
+              <td className="num">{formatPaise(line.amount_paise)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
