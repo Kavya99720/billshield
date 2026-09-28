@@ -1,7 +1,14 @@
 import "@testing-library/jest-dom/vitest";
 import { afterAll, afterEach, beforeAll } from "vitest";
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
 import { server } from "./server";
+
+// Testing Library's default 1000ms findBy*/waitFor timeout is tight on a cold run (the
+// first Vitest invocation in a process, before transforms are cached) -- long enough
+// for a full login -> upload -> analyse round trip through several React Query
+// refetches to occasionally miss it and flake, even though the same assertion is
+// comfortably met on a warm run. 5000ms matches Vitest's own default per-test timeout.
+configure({ asyncUtilTimeout: 5000 });
 import {
   resetCapturedAnalyses,
   resetCapturedCorrections,
