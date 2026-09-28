@@ -11,35 +11,41 @@ const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: false } },
 });
 
+export function AppRoutes() {
+  return (
+    <Routes>
+      <Route path="/login" element={<LoginPage />} />
+      <Route
+        path="/cases"
+        element={
+          <RequireAuth>
+            <Layout>
+              <CasesPage />
+            </Layout>
+          </RequireAuth>
+        }
+      />
+      <Route
+        path="/cases/:id"
+        element={
+          <RequireAuth>
+            <Layout>
+              <CaseDetailPage />
+            </Layout>
+          </RequireAuth>
+        }
+      />
+      <Route path="*" element={<Navigate to="/cases" replace />} />
+    </Routes>
+  );
+}
+
 export default function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
         <AuthProvider>
-          <Routes>
-            <Route path="/login" element={<LoginPage />} />
-            <Route
-              path="/cases"
-              element={
-                <RequireAuth>
-                  <Layout>
-                    <CasesPage />
-                  </Layout>
-                </RequireAuth>
-              }
-            />
-            <Route
-              path="/cases/:id"
-              element={
-                <RequireAuth>
-                  <Layout>
-                    <CaseDetailPage />
-                  </Layout>
-                </RequireAuth>
-              }
-            />
-            <Route path="*" element={<Navigate to="/cases" replace />} />
-          </Routes>
+          <AppRoutes />
         </AuthProvider>
       </BrowserRouter>
     </QueryClientProvider>
