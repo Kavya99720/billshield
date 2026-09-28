@@ -6,6 +6,7 @@ import { Layout } from "./components/Layout";
 import { LoginPage } from "./pages/LoginPage";
 import { CasesPage } from "./pages/CasesPage";
 import { CaseDetailPage } from "./pages/CaseDetailPage";
+import { UploadPage } from "./pages/UploadPage";
 
 const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: false } },
@@ -31,6 +32,16 @@ export function AppRoutes() {
           <RequireAuth>
             <Layout>
               <CaseDetailPage />
+            </Layout>
+          </RequireAuth>
+        }
+      />
+      <Route
+        path="/upload"
+        element={
+          <RequireAuth>
+            <Layout>
+              <UploadPage />
             </Layout>
           </RequireAuth>
         }

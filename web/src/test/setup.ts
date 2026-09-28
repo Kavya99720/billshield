@@ -2,7 +2,14 @@ import "@testing-library/jest-dom/vitest";
 import { afterAll, afterEach, beforeAll } from "vitest";
 import { cleanup } from "@testing-library/react";
 import { server } from "./server";
-import { resetCapturedLetterGenerate, resetCapturedReviews, resetMutableCaseDetail } from "./handlers";
+import {
+  resetCapturedAnalyses,
+  resetCapturedCorrections,
+  resetCapturedLetterGenerate,
+  resetCapturedReviews,
+  resetCapturedUploads,
+  resetMutableCaseDetail,
+} from "./handlers";
 
 // onUnhandledRequest: "error" -- no test may reach a real network; every request
 // must be mocked (NFR-02's fake-only rule, applied to this frontend suite too).
@@ -12,6 +19,9 @@ afterEach(() => {
   resetMutableCaseDetail();
   resetCapturedReviews();
   resetCapturedLetterGenerate();
+  resetCapturedUploads();
+  resetCapturedAnalyses();
+  resetCapturedCorrections();
 });
 afterAll(() => server.close());
 

@@ -1,6 +1,17 @@
 // SYNTHETIC fixtures only (POLICY §1) -- no real patient data.
 import { http, HttpResponse } from "msw";
-import type { CaseDetailOut, CaseOut, LetterOut, MeOut, ReviewAction, ReviewOut } from "../api/types";
+import type {
+  CaseDetailOut,
+  CaseOut,
+  CaseUploadRequest,
+  CorrectionOut,
+  LetterOut,
+  LineCorrectionRequest,
+  MeOut,
+  PolicyOut,
+  ReviewAction,
+  ReviewOut,
+} from "../api/types";
 
 export const SYNTHETIC_ME: MeOut = {
   username: "test-reviewer-1",
@@ -104,6 +115,33 @@ export function getMutableCaseDetail(): CaseDetailOut {
   return mutableCaseDetail;
 }
 
+// Lets a test pick the case's status/bill_lines/gate_reasons before rendering, e.g. to
+// show the FR-39 analyse button (status "extracted") or the FR-40 correction form.
+export function setMutableCaseDetail(patch: Partial<CaseDetailOut>): void {
+  mutableCaseDetail = { ...mutableCaseDetail, ...patch, case: { ...mutableCaseDetail.case, ...patch.case } };
+}
+
+export const SYNTHETIC_POLICIES: PolicyOut[] = [
+  {
+    id: 1,
+    scheme: "PRIVATE",
+    title: "SYNTHETIC Private Policy",
+    version: "1",
+    effective_from: "2026-01-01",
+    effective_to: null,
+    source_file: "synthetic_private_policy.md",
+  },
+  {
+    id: 2,
+    scheme: "PMJAY",
+    title: "SYNTHETIC PMJAY Package Rates",
+    version: "2026.1",
+    effective_from: "2026-01-01",
+    effective_to: null,
+    source_file: "synthetic_pmjay_rates.csv",
+  },
+];
+
 // Shared by the default review handler and any test that needs to simulate a slow
 // response (e.g. an in-flight/double-submit test) while still reflecting the change
 // on the next GET /cases/:id, exactly as the real API would.
@@ -153,10 +191,97 @@ export function resetCapturedLetterGenerate(): void {
   capturedLetterGenerate.length = 0;
 }
 
+// Every POST /cases call this test run has made (FR-38).
+export interface CapturedUpload {
+  csrfToken: string | null;
+  body: CaseUploadRequest;
+}
+
+export const capturedUploads: CapturedUpload[] = [];
+
+export function resetCapturedUploads(): void {
+  capturedUploads.length = 0;
+}
+
+// Every POST /cases/:id/analyse call this test run has made (FR-39).
+export interface CapturedAnalyse {
+  caseId: number;
+  csrfToken: string | null;
+}
+
+export const capturedAnalyses: CapturedAnalyse[] = [];
+
+export function resetCapturedAnalyses(): void {
+  capturedAnalyses.length = 0;
+}
+
+// Every POST /cases/:id/lines/:lineId/correct call this test run has made (FR-40).
+export interface CapturedCorrection {
+  caseId: number;
+  lineId: number;
+  csrfToken: string | null;
+  body: LineCorrectionRequest;
+}
+
+export const capturedCorrections: CapturedCorrection[] = [];
+
+export function resetCapturedCorrections(): void {
+  capturedCorrections.length = 0;
+}
+
 export const handlers = [
   http.get("/api/auth/me", () => HttpResponse.json(SYNTHETIC_ME)),
   http.get("/api/review-queue", () => HttpResponse.json([SYNTHETIC_CASE])),
   http.get("/api/cases/:id", () => HttpResponse.json(mutableCaseDetail)),
+  http.get("/api/policies", () => HttpResponse.json(SYNTHETIC_POLICIES)),
+
+  // FR-38
+  http.post("/api/cases", async ({ request }) => {
+    const body = (await request.json()) as CaseUploadRequest;
+    capturedUploads.push({ csrfToken: request.headers.get("X-CSRF-Token"), body });
+    const newCase: CaseOut = {
+      ...SYNTHETIC_CASE,
+      id: 2,
+      status: "extracted",
+      uploaded_by: SYNTHETIC_ME.username,
+    };
+    return HttpResponse.json(newCase, { status: 201 });
+  }),
+
+  // FR-39
+  http.post("/api/cases/:id/analyse", ({ request, params }) => {
+    const caseId = Number(params.id);
+    capturedAnalyses.push({ caseId, csrfToken: request.headers.get("X-CSRF-Token") });
+    return HttpResponse.json(mutableCaseDetail);
+  }),
+
+  // FR-40
+  http.post("/api/cases/:id/lines/:lineId/correct", async ({ request, params }) => {
+    const caseId = Number(params.id);
+    const lineId = Number(params.lineId);
+    const body = (await request.json()) as LineCorrectionRequest;
+    capturedCorrections.push({ caseId, lineId, csrfToken: request.headers.get("X-CSRF-Token"), body });
+    const line = mutableCaseDetail.bill_lines.find((l) => l.id === lineId);
+    const updatedLine = line
+      ? { ...line, ...body, corrected: true, corrected_at: "2026-06-02T00:00:00Z" }
+      : { ...mutableCaseDetail.bill_lines[0], id: lineId, ...body, corrected: true, corrected_at: "2026-06-02T00:00:00Z" };
+    const result: CorrectionOut = {
+      bill_line: updatedLine,
+      audit_event: {
+        id: 1,
+        entity_type: "bill_line",
+        entity_id: lineId,
+        actor_id: SYNTHETIC_ME.username,
+        action: "correct_line",
+        old_value: null,
+        new_value: null,
+        created_at: "2026-06-02T00:00:00Z",
+      },
+      gate_passed: true,
+      gate_reasons: [],
+    };
+    return HttpResponse.json(result);
+  }),
   http.post("/api/auth/login", async ({ request }) => {
     const body = (await request.json()) as { username: string; password: string };
     if (body.username === SYNTHETIC_ME.username && body.password === "correct-password") {

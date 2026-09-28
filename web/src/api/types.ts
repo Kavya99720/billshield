@@ -108,6 +108,52 @@ export interface CaseDetailOut {
   gate_reasons: string[];
 }
 
+// FR-38: GET /policies (upload picker).
+export interface PolicyOut {
+  id: number;
+  scheme: "PMJAY" | "CGHS" | "PRIVATE";
+  title: string;
+  version: string;
+  effective_from: string;
+  effective_to: string | null;
+  source_file: string;
+}
+
+// FR-38: POST /cases. Exactly one of `bill` or `pdf_base64` is set -- enforced by the
+// UploadPage form, never both.
+export interface CaseUploadRequest {
+  policy_id: number;
+  bill?: Record<string, unknown>;
+  pdf_base64?: string;
+}
+
+// FR-40: POST /cases/{id}/lines/{line_id}/correct. Only changed fields are sent
+// alongside the required reason -- never all three paise fields unconditionally.
+export interface LineCorrectionRequest {
+  amount_paise?: number;
+  quantity?: number;
+  rate_paise?: number;
+  reason: string;
+}
+
+export interface AuditEventOut {
+  id: number;
+  entity_type: string;
+  entity_id: number;
+  actor_id: string;
+  action: string;
+  old_value: unknown;
+  new_value: unknown;
+  created_at: string;
+}
+
+export interface CorrectionOut {
+  bill_line: BillLineOut;
+  audit_event: AuditEventOut;
+  gate_passed: boolean;
+  gate_reasons: string[];
+}
+
 // FR-36: POST /findings/{id}/review. No amount field -- reviewers may only approve,
 // reject or edit the explanation text, and this UI never sends edited_explanation.
 export type ReviewAction = "approve" | "reject";

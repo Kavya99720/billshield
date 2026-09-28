@@ -7,12 +7,16 @@
 export class ApiError extends Error {
   readonly status: number;
   readonly detail: string;
+  // Present only on the RequestValidationError 400 shape ({detail, fields}) -- see
+  // app/routes.py's install_error_handlers. Absent on every other error body.
+  readonly fields?: string[];
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, fields?: string[]) {
     super(detail);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
+    this.fields = fields;
   }
 }
 
@@ -40,6 +44,14 @@ function detailFrom(body: unknown, status: number): string {
   return `Request failed (status ${status}).`;
 }
 
+function fieldsFrom(body: unknown): string[] | undefined {
+  if (body && typeof body === "object" && "fields" in body) {
+    const fields = (body as { fields?: unknown }).fields;
+    if (Array.isArray(fields) && fields.every((f) => typeof f === "string")) return fields as string[];
+  }
+  return undefined;
+}
+
 export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): Promise<T> {
   const method = options.method ?? "GET";
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -56,7 +68,7 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
 
   const body = await parseBody(response);
   if (!response.ok) {
-    throw new ApiError(response.status, detailFrom(body, response.status));
+    throw new ApiError(response.status, detailFrom(body, response.status), fieldsFrom(body));
   }
   return body as T;
 }

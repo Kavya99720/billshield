@@ -9,6 +9,10 @@ export function Layout({ children }: { children: ReactNode }) {
     <div>
       <header>
         <Link to="/cases">BillShield</Link>
+        {" "}
+        <Link to="/cases">Cases</Link>
+        {" "}
+        <Link to="/upload">Upload</Link>
         {me && (
           <span>
             {" "}
