@@ -9,8 +9,11 @@ import {
   SYNTHETIC_CASE_DETAIL,
   SYNTHETIC_LETTER,
   applyReview,
+  capturedAnalyses,
+  capturedCorrections,
   capturedLetterGenerate,
   capturedReviews,
+  setMutableCaseDetail,
 } from "../test/handlers";
 
 function renderCaseDetail() {
@@ -264,5 +267,211 @@ describe("CaseDetailPage", () => {
     await user.click(within(letterSection).getByRole("button", { name: "Generate letter" }));
 
     expect(await within(letterSection).findByRole("alert")).toHaveTextContent("cannot generate a letter");
+  });
+
+  // ---- FR-39: analyse / retry -------------------------------------------------
+
+  it("fr39 analyse posts with CSRF, refetches, and on 503 keeps the rules-only findings", async () => {
+    setMutableCaseDetail({ case: { ...SYNTHETIC_CASE_DETAIL.case, status: "extracted" } });
+    server.use(
+      http.post("/api/cases/:id/analyse", ({ request }) => {
+        setMutableCaseDetail({ case: { ...SYNTHETIC_CASE_DETAIL.case, status: "analysis_partial" } });
+        capturedAnalyses.push({ caseId: 1, csrfToken: request.headers.get("X-CSRF-Token") });
+        return HttpResponse.json(
+          { detail: "AI explanation unavailable (llm_timeout); rules-only findings kept", case_id: 1 },
+          { status: 503 },
+        );
+      }),
+    );
+    const user = userEvent.setup();
+    renderCaseDetail();
+
+    const analyseSection = await screen.findByRole("region", { name: "analyse" });
+    await user.click(within(analyseSection).getByRole("button", { name: "Analyse" }));
+
+    await waitFor(() => expect(capturedAnalyses.length).toBe(1));
+    expect(capturedAnalyses[0].csrfToken).toBe("synthetic-csrf-token");
+
+    // The 503 body itself carries no findings, so the page must refetch the case --
+    // the badge and the Retry label prove the refetch picked up analysis_partial.
+    await screen.findByText("rules-only, no AI explanation");
+    expect(within(analyseSection).getByRole("button", { name: "Retry analysis" })).toBeInTheDocument();
+  });
+
+  it("fr39 hides the analyse section outside extracted/analysis_partial", async () => {
+    setMutableCaseDetail({ case: { ...SYNTHETIC_CASE_DETAIL.case, status: "in_review" } });
+    renderCaseDetail();
+
+    await screen.findByText(/Case 1/);
+    expect(screen.queryByRole("region", { name: "analyse" })).not.toBeInTheDocument();
+  });
+
+  it("fr39 shows the Retry label and badge on analysis_partial", async () => {
+    setMutableCaseDetail({ case: { ...SYNTHETIC_CASE_DETAIL.case, status: "analysis_partial" } });
+    renderCaseDetail();
+
+    const analyseSection = await screen.findByRole("region", { name: "analyse" });
+    expect(within(analyseSection).getByRole("button", { name: "Retry analysis" })).toBeInTheDocument();
+    expect(within(analyseSection).getByText("rules-only, no AI explanation")).toBeInTheDocument();
+  });
+
+  it("fr39 disables the analyse button while a request is in flight", async () => {
+    setMutableCaseDetail({ case: { ...SYNTHETIC_CASE_DETAIL.case, status: "extracted" } });
+    server.use(
+      http.post("/api/cases/:id/analyse", async () => {
+        await delay(50);
+        return HttpResponse.json(SYNTHETIC_CASE_DETAIL);
+      }),
+    );
+    const user = userEvent.setup();
+    renderCaseDetail();
+
+    const analyseSection = await screen.findByRole("region", { name: "analyse" });
+    const button = within(analyseSection).getByRole("button", { name: "Analyse" });
+    await user.click(button);
+    expect(button).toBeDisabled();
+    await waitFor(() => expect(button).not.toBeDisabled());
+  });
+
+  it("fr39 shows a 409 detail verbatim", async () => {
+    setMutableCaseDetail({ case: { ...SYNTHETIC_CASE_DETAIL.case, status: "extracted" } });
+    server.use(
+      http.post("/api/cases/:id/analyse", () =>
+        HttpResponse.json({ detail: "cannot analyse from status uploaded" }, { status: 409 }),
+      ),
+    );
+    const user = userEvent.setup();
+    renderCaseDetail();
+
+    const analyseSection = await screen.findByRole("region", { name: "analyse" });
+    await user.click(within(analyseSection).getByRole("button", { name: "Analyse" }));
+
+    expect(await within(analyseSection).findByRole("alert")).toHaveTextContent("cannot analyse from status");
+  });
+
+  // ---- FR-40: line correction ---------------------------------------------------
+
+  const SYNTHETIC_BILL_LINE = {
+    id: 5,
+    case_id: 1,
+    line_no: 1,
+    description: "Room rent",
+    code: null,
+    quantity: 2,
+    rate_paise: 500_000,
+    amount_paise: 1_000_000,
+    service_date: "2026-06-01",
+    category: "room" as const,
+    corrected: false,
+    corrected_at: null,
+  };
+
+  it("fr40 line correction sends only changed paise fields and a reason with CSRF, refetches, and shows 409 verbatim", async () => {
+    setMutableCaseDetail({
+      case: { ...SYNTHETIC_CASE_DETAIL.case, status: "extraction_mismatch" },
+      bill_lines: [SYNTHETIC_BILL_LINE],
+      gate_reasons: ["line 1: quantity * rate != amount"],
+    });
+    const user = userEvent.setup();
+    renderCaseDetail();
+
+    const section = await screen.findByRole("region", { name: "line correction" });
+    expect(within(section).getByText(/quantity \* rate/)).toBeInTheDocument();
+
+    await user.type(within(section).getByLabelText(/amount_paise/), "900000");
+    await user.type(within(section).getByLabelText("Reason"), "typo in printed total");
+    await user.click(within(section).getByRole("button", { name: "Submit correction" }));
+
+    await waitFor(() => expect(capturedCorrections.length).toBe(1));
+    expect(capturedCorrections[0].csrfToken).toBe("synthetic-csrf-token");
+    expect(capturedCorrections[0].lineId).toBe(5);
+    expect(capturedCorrections[0].body).toEqual({ amount_paise: 900_000, reason: "typo in printed total" });
+
+    await within(section).findByText(/gate now passes/);
+  });
+
+  it("fr40 shows gate-still-fails reasons from the response", async () => {
+    setMutableCaseDetail({
+      case: { ...SYNTHETIC_CASE_DETAIL.case, status: "extraction_mismatch" },
+      bill_lines: [SYNTHETIC_BILL_LINE],
+      gate_reasons: [],
+    });
+    server.use(
+      http.post("/api/cases/:id/lines/:lineId/correct", () =>
+        HttpResponse.json({
+          bill_line: SYNTHETIC_BILL_LINE,
+          audit_event: {
+            id: 1,
+            entity_type: "bill_line",
+            entity_id: 5,
+            actor_id: "test-reviewer-1",
+            action: "correct_line",
+            old_value: null,
+            new_value: null,
+            created_at: "2026-06-02T00:00:00Z",
+          },
+          gate_passed: false,
+          gate_reasons: ["still off by 100 paise"],
+        }),
+      ),
+    );
+    const user = userEvent.setup();
+    renderCaseDetail();
+
+    const section = await screen.findByRole("region", { name: "line correction" });
+    await user.type(within(section).getByLabelText(/amount_paise/), "1");
+    await user.type(within(section).getByLabelText("Reason"), "adjust");
+    await user.click(within(section).getByRole("button", { name: "Submit correction" }));
+
+    await within(section).findByText(/gate still fails/);
+    expect(within(section).getByText("still off by 100 paise")).toBeInTheDocument();
+  });
+
+  it("fr40 disables submit without a reason or without any changed field, and rejects non-digit input", async () => {
+    setMutableCaseDetail({
+      case: { ...SYNTHETIC_CASE_DETAIL.case, status: "extraction_mismatch" },
+      bill_lines: [SYNTHETIC_BILL_LINE],
+      gate_reasons: [],
+    });
+    const user = userEvent.setup();
+    renderCaseDetail();
+
+    const section = await screen.findByRole("region", { name: "line correction" });
+    const submit = within(section).getByRole("button", { name: "Submit correction" });
+    expect(submit).toBeDisabled();
+
+    await user.type(within(section).getByLabelText("Reason"), "adjust");
+    expect(submit).toBeDisabled(); // reason alone, no changed field
+
+    await user.type(within(section).getByLabelText(/amount_paise/), "12.50");
+    expect(submit).toBeDisabled(); // non-digit input never enables submit
+
+    await user.clear(within(section).getByLabelText(/amount_paise/));
+    await user.type(within(section).getByLabelText(/amount_paise/), "1250");
+    expect(submit).toBeEnabled();
+  });
+
+  it("fr40 shows a supersede warning on post-gate statuses, and a 409 verbatim", async () => {
+    setMutableCaseDetail({
+      case: { ...SYNTHETIC_CASE_DETAIL.case, status: "in_review" },
+      bill_lines: [SYNTHETIC_BILL_LINE],
+      gate_reasons: [],
+    });
+    server.use(
+      http.post("/api/cases/:id/lines/:lineId/correct", () =>
+        HttpResponse.json({ detail: "cannot correct a line while an approved finding exists in this run" }, { status: 409 }),
+      ),
+    );
+    const user = userEvent.setup();
+    renderCaseDetail();
+
+    const section = await screen.findByRole("region", { name: "line correction" });
+    expect(within(section).getByText(/supersede/)).toBeInTheDocument();
+
+    await user.type(within(section).getByLabelText(/amount_paise/), "1");
+    await user.type(within(section).getByLabelText("Reason"), "adjust");
+    await user.click(within(section).getByRole("button", { name: "Submit correction" }));
+
+    expect(await within(section).findByRole("alert")).toHaveTextContent("approved finding exists in this run");
   });
 });

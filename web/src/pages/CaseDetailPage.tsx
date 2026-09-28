@@ -1,10 +1,17 @@
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import { useParams } from "react-router-dom";
 import { useAuth } from "../auth/AuthProvider";
-import { useCaseDetail, useGenerateLetter, useLetter, useReviewFinding } from "../api/queries";
+import {
+  useAnalyseCase,
+  useCaseDetail,
+  useCorrectLine,
+  useGenerateLetter,
+  useLetter,
+  useReviewFinding,
+} from "../api/queries";
 import { formatPaise } from "../money";
 import { ErrorMessage } from "../components/ErrorMessage";
-import type { FindingOut, FindingType } from "../api/types";
+import type { BillLineOut, CaseStatus, FindingOut, FindingType } from "../api/types";
 
 const TYPE_LABELS: Record<FindingType, string> = {
   package_overcharge: "Package overcharge",
@@ -29,7 +36,7 @@ export function CaseDetailPage() {
   if (detail.isError) return <ErrorMessage error={detail.error} />;
   if (!detail.data) return null;
 
-  const { case: caseOut, findings, totals } = detail.data;
+  const { case: caseOut, bill_lines: billLines, findings, totals, gate_reasons: gateReasons } = detail.data;
   const sure = findings.filter((f) => f.confidence === "sure");
   const needsReview = findings.filter((f) => f.confidence === "needs_review");
 
@@ -41,6 +48,14 @@ export function CaseDetailPage() {
       <p>
         Scheme: {caseOut.scheme} · Status: {caseOut.status}
       </p>
+
+      <AnalyseSection caseId={caseId} status={caseOut.status} />
+      <LineCorrectionSection
+        caseId={caseId}
+        status={caseOut.status}
+        billLines={billLines}
+        gateReasons={gateReasons}
+      />
 
       {/* Every figure below is the API's totals.*_paise, formatted only -- never
           summed or recomputed here (FR-35, FR-31). */}
@@ -203,4 +218,150 @@ function LetterSection({ caseId, status }: { caseId: number; status: string }) {
   }
 
   return null;
+}
+
+// FR-39. The button's visibility follows the server's own state machine exactly --
+// only "extracted" and "analysis_partial" are statuses POST /cases/{id}/analyse
+// accepts (§4); every other status shows neither the button nor the badge. On a 503
+// the case has already moved to analysis_partial server-side with the rules findings
+// kept (AI-06), so this refetches on both success and failure (useAnalyseCase's
+// onSettled) rather than only on success.
+function AnalyseSection({ caseId, status }: { caseId: number; status: CaseStatus }) {
+  const { me } = useAuth();
+  const analyseCase = useAnalyseCase(caseId);
+
+  if (status !== "extracted" && status !== "analysis_partial") return null;
+
+  return (
+    <section aria-label="analyse">
+      {status === "analysis_partial" && <p>rules-only, no AI explanation</p>}
+      <button
+        type="button"
+        onClick={() => analyseCase.mutate(me?.csrf_token ?? "")}
+        disabled={analyseCase.isPending}
+      >
+        {status === "analysis_partial" ? "Retry analysis" : "Analyse"}
+      </button>
+      <p>This can take a few minutes.</p>
+      {analyseCase.isError && <ErrorMessage error={analyseCase.error} />}
+    </section>
+  );
+}
+
+const PAISE_FIELDS = ["amount_paise", "quantity", "rate_paise"] as const;
+type PaiseField = (typeof PAISE_FIELDS)[number];
+
+const SUPERSEDE_STATUSES: CaseStatus[] = ["extracted", "analysed", "analysis_partial", "in_review"];
+const CORRECTABLE_STATUSES: CaseStatus[] = ["extraction_mismatch", ...SUPERSEDE_STATUSES];
+
+// FR-40. Shown on every status the server allows a correction from (§4, FR-04) -- a
+// superset of Streamlit's "only right after a failed gate" behaviour. Blank means
+// "leave this field unchanged" (replacing Streamlit's -1 sentinel); only digits are
+// accepted since these are integer paise, never a rupee value (POLICY §2). The server's
+// 409 ("an approved finding exists in this run") is shown verbatim rather than
+// predicted client-side, the same pattern as FR-36.
+function LineCorrectionSection({
+  caseId,
+  status,
+  billLines,
+  gateReasons,
+}: {
+  caseId: number;
+  status: CaseStatus;
+  billLines: BillLineOut[];
+  gateReasons: string[];
+}) {
+  const { me } = useAuth();
+  const correctLine = useCorrectLine(caseId);
+  const [lineId, setLineId] = useState<number | null>(billLines[0]?.id ?? null);
+  const [fields, setFields] = useState<Record<PaiseField, string>>({
+    amount_paise: "",
+    quantity: "",
+    rate_paise: "",
+  });
+  const [reason, setReason] = useState("");
+
+  if (!CORRECTABLE_STATUSES.includes(status) || billLines.length === 0) return null;
+
+  const trimmedReason = reason.trim();
+  const changedFields = PAISE_FIELDS.filter((f) => fields[f] !== "");
+  const allDigits = changedFields.every((f) => /^\d+$/.test(fields[f]));
+  const canSubmit = lineId !== null && trimmedReason !== "" && changedFields.length > 0 && allDigits;
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!canSubmit || lineId === null) return;
+    const body: { amount_paise?: number; quantity?: number; rate_paise?: number; reason: string } = {
+      reason: trimmedReason,
+    };
+    for (const f of changedFields) body[f] = Number(fields[f]);
+    correctLine.mutate({ lineId, body, csrfToken: me?.csrf_token ?? "" });
+  }
+
+  return (
+    <section aria-label="line correction">
+      <h3>Correct a line</h3>
+      {SUPERSEDE_STATUSES.includes(status) && (
+        <p>
+          Submitting a correction here will supersede this run&apos;s proposed findings and start a new analysis
+          run.
+        </p>
+      )}
+      <form onSubmit={handleSubmit}>
+        <div>
+          <label htmlFor="correction-line">Line to correct</label>
+          <select
+            id="correction-line"
+            value={lineId ?? ""}
+            onChange={(e) => setLineId(e.target.value ? Number(e.target.value) : null)}
+          >
+            {billLines.map((line) => (
+              <option key={line.id} value={line.id}>
+                Line {line.line_no}: {line.description}
+              </option>
+            ))}
+          </select>
+        </div>
+        {PAISE_FIELDS.map((f) => (
+          <div key={f}>
+            <label htmlFor={`correction-${f}`}>{f} (blank = unchanged)</label>
+            <input
+              id={`correction-${f}`}
+              value={fields[f]}
+              onChange={(e) => setFields((prev) => ({ ...prev, [f]: e.target.value }))}
+            />
+          </div>
+        ))}
+        <div>
+          <label htmlFor="correction-reason">Reason</label>
+          <input id="correction-reason" value={reason} onChange={(e) => setReason(e.target.value)} />
+        </div>
+        <button type="submit" disabled={!canSubmit || correctLine.isPending}>
+          Submit correction
+        </button>
+      </form>
+      {gateReasons.length > 0 && (
+        <ul>
+          {gateReasons.map((r) => (
+            <li key={r}>{r}</li>
+          ))}
+        </ul>
+      )}
+      {correctLine.isSuccess && (
+        <p>
+          {correctLine.data.gate_passed
+            ? "Correction applied — the extraction gate now passes."
+            : "Correction applied, but the gate still fails."}
+        </p>
+      )}
+      {correctLine.isSuccess && !correctLine.data.gate_passed && correctLine.data.gate_reasons.length > 0 && (
+        <ul>
+          {correctLine.data.gate_reasons.map((r) => (
+            <li key={r}>{r}</li>
+          ))}
+        </ul>
+      )}
+      {correctLine.isError && <ErrorMessage error={correctLine.error} />}
+    </section>
+  );
 }
