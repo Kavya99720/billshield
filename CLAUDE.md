@@ -19,7 +19,7 @@ No other dependency without asking first.
 - app/: main.py, db.py, models.py, schemas.py, routes.py, auth.py, accounts.py, services.py, extract.py, masking.py, rag.py, rules.py, agent.py, llm.py, letters.py (module map and import layering: docs/ARCHITECTURE.md, NFR-07)
 - mcp_server.py — read-only MCP server (stdio)
 - ui/app.py — Streamlit UI
-- web/ — React/TS frontend (login, cases, case detail, approve/reject, letter view; FR-35, FR-36, FR-37); web/e2e/ holds the Playwright test (NFR-08)
+- web/ — React/TS frontend, the primary UI (login, upload, analyse/retry, line correction, cases, case detail, approve/reject, letter view; FR-35–FR-40); web/e2e/ holds the Playwright test (NFR-08)
 - scripts/ — data loading and utilities
 - samples/ — bills/, references/, attack/ (all SYNTHETIC)
 - evals/ — real-LLM golden-set runner
