@@ -18,7 +18,7 @@
 | `app/rules.py` | Every deterministic check and **every amount and total**: extraction gate / `check_arithmetic`, duplicates, package match, inclusion billed separately, room-rent cap, proportionate deduction, non-payable (via `rag`), itemisation, `not_checked`, rate-above-schedule, SEC-06 detector, supersession flags, `compute_totals`, `letter_total`; sets confidence | FR-03, FR-05, FR-07–FR-16, FR-19, FR-25, FR-27, FR-31, SEC-06, AI-04 |
 | `app/rag.py` | Policy chunking at load; hand-written BM25 over `policy_chunks` filtered by `policy_id`, `scheme` and effective date; exact rate lookup by code | FR-05, FR-06, FR-26 |
 | `app/masking.py` | Pass 1 (**reads `case_identity`**) and pass 2 regex; `store_identity` (**the only writer of `case_identity`**, called by `services.create_case`); date → day offset; `scan()` used by the outbound guard; masks rejection reasons before memory write | SEC-02, SEC-11, FR-01, FR-18 |
-| `app/llm.py` | The single LLM entrypoint: provider interface (`ClaudeCliProvider`, `FakeProvider`, later an API provider), outbound PHI guard, `<bill_data>`/`<policy_text>` wrapping and data-only system prompt, strict JSON schema, 120 s timeout + one retry | AI-01, AI-02, AI-03, SEC-03, SEC-04, SEC-07 |
+| `app/llm.py` | The single LLM entrypoint: provider interface (`ClaudeCliProvider`, which finds its binary via `CLAUDE_BIN`, then `PATH`, then `~/.local/bin/claude.exe`, on first call; `FakeProvider`; later an API provider), outbound PHI guard, `<bill_data>`/`<policy_text>` wrapping and data-only system prompt, strict JSON schema, 120 s timeout + one retry | AI-01, AI-02, AI-03, SEC-03, SEC-04, SEC-07 |
 | `app/agent.py` | ReAct loop, the 6 tools with JSON schemas, `before_tool`/`after_tool` hooks, `MAX_STEPS = 8`, recall-first; `submit_findings` attaches `explanation` text to existing finding IDs only (no amount or confidence field in its schema) | AI-05, AI-07–AI-11, SEC-05 |
 | `app/letters.py` | Render the masked letter from approved findings (stored masked); view-time substitution of real details (**reads `case_identity`**) | FR-19, SEC-09, SEC-11 |
 | `mcp_server.py` | stdio MCP server, 4 read-only tools, every output passed through `masking` | FR-22, FR-23, FR-24, NFR-06 |
@@ -26,7 +26,9 @@
 | `web/` | React/TS frontend: login, case list, case detail, approve/reject a finding, draft letter view (FR-36, FR-37); talks to the API over HTTP via a same-origin `/api` dev proxy only, imports nothing from `app/` or `ui/`, uses only the session cookie (never the API key) | FR-35, FR-36, FR-37, SEC-22 |
 | `web/e2e/` | One Playwright browser end-to-end test against a throwaway DB and a second uvicorn instance; never touches `billshield.db` or the developer's `.env` | NFR-08 |
 | `scripts/` | `load_reference_data.py` (calls the `services` admin loaders), `seed_samples.py` (loads `samples/`) | FR-26 |
-| `evals/run_golden.py` | Golden set against the real LLM; writes `docs/EVALS.md` | NFR-05 |
+| `evals/run_golden.py` | Golden set against the real LLM in a throwaway DB; refuses `FakeProvider`; writes timestamped JSON to `evals/results/` (see [EVALS.md](EVALS.md)) | NFR-05 |
+| `evals/scoring.py` | Pure label validation, finding matching (type + `line_no` + `amount_paise`), per-bill pass/fail, recall/precision and Wilson 95% intervals; shared by the runner and `tests/test_golden.py` | NFR-05 |
+| `evals/golden/labels.json` | Draft expected findings for every bill in `samples/bills/` | NFR-05 |
 
 ### Import layering (NFR-07)
 

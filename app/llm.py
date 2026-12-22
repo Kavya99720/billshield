@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -52,14 +53,51 @@ class Provider(Protocol):
     def complete(self, system: str, user: str, timeout_s: int) -> str: ...
 
 
+class ClaudeBinaryNotFound(RuntimeError):
+    """No Claude CLI binary could be located; the message names CLAUDE_BIN. (AI-01)"""
+
+
+def _legacy_claude_path() -> Path:
+    return Path.home() / ".local" / "bin" / "claude.exe"
+
+
+def resolve_claude_bin() -> str:
+    """Locate the Claude CLI: CLAUDE_BIN, then `claude` on PATH, then the legacy
+    ~/.local/bin/claude.exe path. An explicit CLAUDE_BIN is returned as given (not
+    checked for existence), so pointing it at a missing path still fails fast at call time.
+    Raises ClaudeBinaryNotFound, naming CLAUDE_BIN, when nothing is found. (AI-01)"""
+    explicit = os.getenv("CLAUDE_BIN")
+    if explicit:
+        return explicit
+    on_path = shutil.which("claude")
+    if on_path:
+        return on_path
+    legacy = _legacy_claude_path()
+    if legacy.exists():
+        return str(legacy)
+    raise ClaudeBinaryNotFound(
+        "Claude CLI not found: set the CLAUDE_BIN environment variable to its full path "
+        "(or put `claude` on PATH)"
+    )
+
+
 class ClaudeCliProvider:
-    """Claude Code CLI in print mode, JSON output, no tools, neutral temp cwd. (AI-01, ADR 0003)"""
+    """Claude Code CLI in print mode, JSON output, no tools, neutral temp cwd. (AI-01, ADR 0003)
+
+    The binary is resolved lazily on the first call, so constructing the provider never
+    fails and a missing binary surfaces inside call_llm's retry/failure handling (AI-02)."""
 
     def __init__(self) -> None:
-        self._bin = os.getenv("CLAUDE_BIN") or str(Path.home() / ".local" / "bin" / "claude.exe")
+        self._bin: str | None = None
         self._model = os.getenv("LLM_MODEL") or "sonnet"
 
     def complete(self, system: str, user: str, timeout_s: int) -> str:
+        if self._bin is None:
+            try:
+                self._bin = resolve_claude_bin()
+            except ClaudeBinaryNotFound:
+                logger.error("error_code=claude_binary_not_found hint=set CLAUDE_BIN")
+                raise
         argv = [
             self._bin,
             "-p",

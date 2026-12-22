@@ -271,8 +271,11 @@ def _parse_header(labels: dict[str, str]) -> tuple[BillHeader, IdentityFields]:
 
 def extract_pdf(data: bytes, provider: Optional[Provider] = None) -> ExtractedBill:
     """Text-based PDF via pypdf, then extract_text. (FR-02)"""
-    reader = PdfReader(io.BytesIO(data))
-    text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    except Exception:  # untrusted bytes: any parser failure is bad input, never a 500
+        raise ExtractionError("invalid_pdf") from None
     bill = extract_text(text, provider)
     return bill if bill.method == "llm_fallback" else ExtractedBill(
         bill.header, bill.lines, bill.identity, "pdf"

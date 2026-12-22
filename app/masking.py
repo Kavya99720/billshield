@@ -95,8 +95,12 @@ def _bounded_literal_pattern(value: str) -> Pattern:
     """Word-bounded literal match, so a name part like "Ram" never matches inside
     "Pramod" or "program". A doctor who happens to share the patient's surname
     may still be over-masked as a side effect of this — accepted as the safer
-    failure mode (SEC-02)."""
-    return re.compile(rf"\b{re.escape(value)}\b", re.IGNORECASE)
+    failure mode (SEC-02).
+
+    Uses look-arounds, not \\b: \\b fails when the value itself starts or ends with a
+    non-word character (an address ending in "." or ")"), which would leave that PHI
+    unmasked and invisible to the SEC-03 outbound guard."""
+    return re.compile(rf"(?<!\w){re.escape(value)}(?!\w)", re.IGNORECASE)
 
 
 def _flexible_digit_pattern(digits: str) -> Pattern:

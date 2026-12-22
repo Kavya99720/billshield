@@ -113,6 +113,20 @@ def test_sec02_common_word_name_part_not_masked():
     assert mask_text("UHID: MH0123456789", identity) == "UHID: [UHID]"
 
 
+def test_sec02_address_ending_in_punctuation_is_masked_and_guarded():
+    """A known address that ends in a non-word character (".", ")") is still masked by
+    pass 1 and still seen by scan(); a \\b-bounded pattern missed it. (SEC-02, SEC-03)"""
+    identity = _identity(address="12 MG Road, Pune.")
+    text = "Billed to 12 MG Road, Pune. for the stay."
+    assert "[ADDRESS]" in mask_text(text, identity)
+    assert "MG Road" not in mask_text(text, identity)
+    assert "ADDRESS" in scan(text, identity)
+    assert scan(mask_text(text, identity), identity) == []
+
+    bracketed = _identity(address="Flat 4 (Block B)")
+    assert mask_text("Lives at Flat 4 (Block B) now", bracketed) == "Lives at [ADDRESS] now"
+
+
 def test_dates_to_day_offsets():
     """Exact dates become day offsets relative to admission_date. (SEC-02)"""
     admission = date(2026, 1, 1)

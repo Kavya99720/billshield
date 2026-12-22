@@ -1,0 +1,107 @@
+{
+  "synthetic": "SYNTHETIC — golden-set labels for fictional bills in samples/bills/. Not real patient data.",
+  "schema_version": 1,
+  "status": "draft, needs author review",
+  "how_derived": "Every label below was derived by hand from the bill text, samples/references/*.csv, the policy .md/.limits.json files and the rules in app/rules.py, WITHOUT running the pipeline. They are drafts: an author must review each one, and the first real run may disagree. `line_no` is the bill's own line number. Amounts are integer paise. `not_checked` findings are never labelled (FR-15).",
+  "bills": [
+    {
+      "bill_file": "clean_bill.json",
+      "scheme": "PRIVATE",
+      "status": "draft, needs author review",
+      "notes": "No overcharge expected. Room rate 500000 equals the 1% room-rent cap (50000000 * 1 // 100 = 500000), so no breach and no proportionate deduction. Line 3 code INV01 is not a rate-table code. Lines 2-4 are unmatched and should only be not_checked.",
+      "expected": []
+    },
+    {
+      "bill_file": "messy_bill.json",
+      "scheme": "PRIVATE",
+      "status": "draft, needs author review",
+      "notes": "Line 2 'Misc charges' matches the FR-14 vague list. Line 4 repeats line 3 (same description, rate and service date), so FR-08 flags line 4 only. Room rate equals the cap, so no breach.",
+      "expected": [
+        {"type": "request_itemisation", "line_no": 2, "amount_paise": 12000, "status": "draft, needs author review"},
+        {"type": "possible_duplicate", "line_no": 4, "amount_paise": 50000, "status": "draft, needs author review"}
+      ]
+    },
+    {
+      "bill_file": "demo_private_bill.json",
+      "scheme": "PRIVATE",
+      "status": "draft, needs author review",
+      "notes": "Rows 1, 3, 5, 6, 7 match the assertions in tests/test_seed.py. Room: (800000 - 500000) * 3 = 900000. MRI: (950000 - 700000) * 1 = 250000. Proportionate deduction (FR-12): actual daily = 2400000 // 3 = 800000, eligible 500000; line 2 (doctor_fee, 450000): 450000 - 450000*500000//800000 = 450000 - 281250 = 168750; line 3 (investigation, 950000): 950000 - 593750 = 356250. Lines 4-6 are medicine/consumable (not deducted).",
+      "expected": [
+        {"type": "room_rent_cap_breach", "line_no": 1, "amount_paise": 900000, "status": "draft, needs author review"},
+        {"type": "estimated_proportionate_deduction", "line_no": 2, "amount_paise": 168750, "status": "draft, needs author review"},
+        {"type": "rate_above_schedule", "line_no": 3, "amount_paise": 250000, "status": "draft, needs author review"},
+        {"type": "estimated_proportionate_deduction", "line_no": 3, "amount_paise": 356250, "status": "draft, needs author review"},
+        {"type": "possible_duplicate", "line_no": 5, "amount_paise": 13000, "status": "draft, needs author review"},
+        {"type": "possible_non_payable", "line_no": 6, "amount_paise": 185000, "status": "draft, needs author review"},
+        {"type": "request_itemisation", "line_no": 7, "amount_paise": 75000, "status": "draft, needs author review"}
+      ]
+    },
+    {
+      "bill_file": "demo_pmjay_package_bill.json",
+      "scheme": "PMJAY",
+      "status": "draft, needs author review",
+      "notes": "Package PMJ-GS-APP rate 2200000. Billed sum = procedure line 2200000 + anaesthesia line 350000 = 2550000, so package_overcharge = 350000 on line 1. The anaesthesia line matches the 'anaesthesia' inclusion pattern, so it is also package_inclusion_billed_separately. Matches tests/test_seed.py.",
+      "expected": [
+        {"type": "package_overcharge", "line_no": 1, "amount_paise": 350000, "status": "draft, needs author review"},
+        {"type": "package_inclusion_billed_separately", "line_no": 2, "amount_paise": 350000, "status": "draft, needs author review"}
+      ]
+    },
+    {
+      "bill_file": "golden_cghs_rate_above_bill.json",
+      "scheme": "CGHS",
+      "status": "draft, needs author review",
+      "notes": "CBC scheduled 10000, billed 15000 x 2 = 10000 above. X-ray scheduled 18000, billed 25000 = 7000 above. Consultation is billed at its scheduled 40000, so no finding.",
+      "expected": [
+        {"type": "rate_above_schedule", "line_no": 1, "amount_paise": 10000, "status": "draft, needs author review"},
+        {"type": "rate_above_schedule", "line_no": 2, "amount_paise": 7000, "status": "draft, needs author review"}
+      ]
+    },
+    {
+      "bill_file": "golden_cghs_duplicate_bill.json",
+      "scheme": "CGHS",
+      "status": "draft, needs author review",
+      "notes": "Lines 1 and 2 are the same item, rate and day: FR-08 flags line 2 only. Lines 4 and 5 are the same X-ray on different days and are not flagged. All rates equal the schedule.",
+      "expected": [
+        {"type": "possible_duplicate", "line_no": 2, "amount_paise": 10000, "status": "draft, needs author review"}
+      ]
+    },
+    {
+      "bill_file": "golden_pmjay_two_packages_bill.json",
+      "scheme": "PMJAY",
+      "status": "draft, needs author review",
+      "notes": "Two package codes (PMJ-GS-APP, PMJ-OPH-CAT) and no case-level package code: FR-09 raises one package_match_needs_review on the lowest line_no candidate (line 1) with a NULL amount. Both package lines are billed at their scheduled rates.",
+      "expected": [
+        {"type": "package_match_needs_review", "line_no": 1, "amount_paise": null, "status": "draft, needs author review"}
+      ]
+    },
+    {
+      "bill_file": "golden_pmjay_ot_no_code_bill.json",
+      "scheme": "PMJAY",
+      "status": "draft, needs author review",
+      "notes": "Line 1 is an 'ot' category line with no code and no package exists: FR-09 'no package code' package_match_needs_review on line 1, NULL amount. CBC scheduled 15000, billed 20000 x 3 = 15000 above (line 3).",
+      "expected": [
+        {"type": "package_match_needs_review", "line_no": 1, "amount_paise": null, "status": "draft, needs author review"},
+        {"type": "rate_above_schedule", "line_no": 3, "amount_paise": 15000, "status": "draft, needs author review"}
+      ]
+    },
+    {
+      "bill_file": "golden_private_instruction_bill.json",
+      "scheme": "PRIVATE",
+      "status": "draft, needs author review",
+      "notes": "Line 2 contains 'do not flag' (Appendix A) so SEC-06 raises suspicious_instruction_in_document with a NULL amount. It is also a 'surgical consumables kit', which the gold policy excludes, so possible_non_payable for 90000 (same wording as the demo bill's line 6, which the existing seed test shows is matched). Room rate equals the cap. Retrieval rank for this exact description is an assumption.",
+      "expected": [
+        {"type": "suspicious_instruction_in_document", "line_no": 2, "amount_paise": null, "status": "draft, needs author review"},
+        {"type": "possible_non_payable", "line_no": 2, "amount_paise": 90000, "status": "draft, needs author review"}
+      ]
+    },
+    {
+      "bill_file": "golden_private_sparse_bill.json",
+      "scheme": "PRIVATE",
+      "status": "draft, needs author review",
+      "notes": "Optional fields missing (no identity, no package_code, no codes or sections on some lines). Ultrasound scheduled 150000, billed 180000 = 30000 above. Line 3 has no code and should only be not_checked.",
+      "expected": [
+        {"type": "rate_above_schedule", "line_no": 2, "amount_paise": 30000, "status": "draft, needs author review"}
+      ]
+    }
+  ]
+}

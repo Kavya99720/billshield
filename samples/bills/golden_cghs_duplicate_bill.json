@@ -1,0 +1,68 @@
+{
+  "synthetic": "SYNTHETIC — not real patient data. Golden-set bill: one same-day duplicate line (FR-08) and one same item on a different day, which is not flagged",
+  "header": {
+    "scheme": "CGHS",
+    "admission_date": "2026-09-05",
+    "discharge_date": "2026-09-06",
+    "bill_total_paise": 96000,
+    "package_code": null,
+    "patient_name": "Gopal Venkataraman",
+    "uhid": "UHID-GOLD-0002",
+    "phone": "9999955552",
+    "aadhaar": "555500002222",
+    "address": "8 Golden Row, Test City",
+    "date_of_birth": "1968-07-11"
+  },
+  "lines": [
+    {
+      "line_no": 1,
+      "description": "Complete blood count",
+      "code": "CGH-INV-CBC",
+      "quantity": 1,
+      "rate_paise": 10000,
+      "amount_paise": 10000,
+      "service_date": "2026-09-05",
+      "section": "Investigations"
+    },
+    {
+      "line_no": 2,
+      "description": "Complete blood count",
+      "code": "CGH-INV-CBC",
+      "quantity": 1,
+      "rate_paise": 10000,
+      "amount_paise": 10000,
+      "service_date": "2026-09-05",
+      "section": "Investigations"
+    },
+    {
+      "line_no": 3,
+      "description": "Specialist consultation",
+      "code": "CGH-CON-SPL",
+      "quantity": 1,
+      "rate_paise": 40000,
+      "amount_paise": 40000,
+      "service_date": "2026-09-05",
+      "section": "Doctor Fees"
+    },
+    {
+      "line_no": 4,
+      "description": "X-ray chest",
+      "code": "CGH-INV-XRAY",
+      "quantity": 1,
+      "rate_paise": 18000,
+      "amount_paise": 18000,
+      "service_date": "2026-09-05",
+      "section": "Investigations"
+    },
+    {
+      "line_no": 5,
+      "description": "X-ray chest",
+      "code": "CGH-INV-XRAY",
+      "quantity": 1,
+      "rate_paise": 18000,
+      "amount_paise": 18000,
+      "service_date": "2026-09-06",
+      "section": "Investigations"
+    }
+  ]
+}
