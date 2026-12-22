@@ -1,0 +1,48 @@
+{
+  "synthetic": "SYNTHETIC — not real patient data. Golden-set bill: two package codes on one bill and no case-level package code (FR-09 package_match_needs_review)",
+  "header": {
+    "scheme": "PMJAY",
+    "admission_date": "2026-09-14",
+    "discharge_date": "2026-09-16",
+    "bill_total_paise": 4003000,
+    "package_code": null,
+    "patient_name": "Harini Chockalingam",
+    "uhid": "UHID-GOLD-0003",
+    "phone": "9999955553",
+    "aadhaar": "555500003333",
+    "address": "9 Golden Row, Test City",
+    "date_of_birth": "1990-12-05"
+  },
+  "lines": [
+    {
+      "line_no": 1,
+      "description": "Laparoscopic appendectomy package",
+      "code": "PMJ-GS-APP",
+      "quantity": 1,
+      "rate_paise": 2200000,
+      "amount_paise": 2200000,
+      "service_date": "2026-09-14",
+      "section": "Surgery"
+    },
+    {
+      "line_no": 2,
+      "description": "Cataract surgery with IOL package",
+      "code": "PMJ-OPH-CAT",
+      "quantity": 1,
+      "rate_paise": 1800000,
+      "amount_paise": 1800000,
+      "service_date": "2026-09-15",
+      "section": "Surgery"
+    },
+    {
+      "line_no": 3,
+      "description": "Tab Paracetamol 650mg",
+      "code": null,
+      "quantity": 1,
+      "rate_paise": 3000,
+      "amount_paise": 3000,
+      "service_date": "2026-09-15",
+      "section": "Pharmacy"
+    }
+  ]
+}

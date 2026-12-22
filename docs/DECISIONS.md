@@ -213,3 +213,31 @@ Decisions from the pre-spec grilling session on `docs/BRIEF.md`. Each entry: que
 ### 44. NFR-08 revised to drive upload and analyse through the browser, including a real re-login
 **Decision:** `web/e2e/review.spec.ts`'s API-only `uploadAndAnalyse` helper is replaced with real browser interaction: `page.goto("/upload")`, selecting the policy, `setInputFiles` on the file input, and clicking Upload, then clicking Analyse and asserting the 503 alert text and the `analysis_partial` badge — for both case A (as `uploader-1`) and case B (as `reviewer-1`). A logout-then-login-as-a-different-user step is added between uploading case A and reviewing it, so NFR-08 exercises the Step 0 CSRF fix (#38) in a real, non-mocked browser, not just in Vitest. The test title is renamed to `"nfr08 uploads and analyses via the UI, approves all findings and drafts a letter, and is refused on own upload"` and SPEC §13's NFR-08 row is updated to match. `reviewerCtx` (a Playwright `APIRequestContext`) is kept only for the independent `freshTotals()` check that DECISIONS #34 relies on — that check must stay a separate, out-of-band verification, not something read back from the same browser session being tested.
 **Date:** 2026-09-28
+
+---
+
+## Modernisation pass: portable LLM binary, golden set, CI, README
+
+### 45. Claude CLI resolution order, resolved lazily
+**Decision:** `app/llm.py` resolves the binary as `CLAUDE_BIN` (an empty value counts as unset), then `shutil.which("claude")`, then the old `~/.local/bin/claude.exe`, and raises `ClaudeBinaryNotFound` (a `RuntimeError` whose message names `CLAUDE_BIN`) when none is found. An explicit `CLAUDE_BIN` is returned as given and is not checked for existence, so pointing it at a missing path still fails at call time; NFR-08's setup relies on exactly that. Resolution happens on the first `complete()` call, not in the constructor: `call_llm` builds the default provider outside its retry/failure handling, so raising in the constructor would turn a missing binary into an uncaught crash and a `500`. Raised inside `complete()`, it follows the normal path (`ai_unavailable`, then `analysis_partial`, `503`, AI-06). `FakeProvider` and `call_llm` are unchanged.
+**Date:** 2026-12-22
+
+### 46. Golden labels are JSON, hand-derived and marked draft
+**Decision:** YAML would need PyYAML, which is not in the NFR-01 stack, so the labels are `evals/golden/labels.json`, read with the built-in `json` module. Every label and bill carries `"status": "draft, needs author review"`. They were derived by reading the bills, the rate CSVs, the policy files and `app/rules.py`; the pipeline was not run to produce them, so a first real run may disagree and that disagreement is the review signal. The bills the labels depend on most (`golden_private_instruction_bill.json`) lean on BM25 ranking, which was reasoned about, not executed.
+**Date:** 2026-12-22
+
+### 47. What is scored, and how
+**Decision:** A finding matches a label on (type, the bill's own `line_no`, `amount_paise`), the SPEC NFR-05 rule with `line_no` standing in for `bill_line_id`, which differs per database. All finding types except `not_checked` are scored (FR-15), so the 10 scored types are each labelled at least once. Keys are compared as a multiset. A bill "passes" only on an exact match (nothing missed, nothing extra). Recall and precision are pooled over all bills. Wilson 95% intervals are reported for the pass rate, recall and precision, but the NFR-05 bar (both at least 90%) is compared on the point estimates, as SPEC states it. The real-LLM runner writes `evals/results/golden_<UTC timestamp>.json` (types, line numbers, amounts and counts only, no environment values) and refuses `FakeProvider`. `docs/SPEC.md` was changed to say so (changelog 2026-12-22).
+**Date:** 2026-12-22
+
+### 48. Golden set size: 10 bills from 4
+**Decision:** `samples/bills/` held 4 bills, not the 5 first assumed. Six `golden_*.json` bills were added to reach the 10 NFR-05 asks for, covering only existing finding types: rate above schedule (CGHS and PMJAY), a same-day duplicate next to a same-item-different-day non-duplicate, two package codes on one bill, an OT line with no code and no package, an injection phrase on an excluded item, and a bill with optional fields missing. `clean_bill.json` is the no-overcharge bill. "Wrong tax" and "missing fields" were not added as finding types because SPEC has none; "missing fields" is exercised as input shape only. The set has 20 labelled findings.
+**Date:** 2026-12-22
+
+### 49. Two small security fixes, the rest only listed
+**Decision:** (a) `masking._bounded_literal_pattern` used `\b`, which fails when a known value starts or ends in a non-word character, so an address ending in `.` or `)` was never masked in pass 1 and never seen by the SEC-03 guard; it now uses `(?<!\w)…(?!\w)`, identical for word-edged values. (b) `extract_pdf` let any pypdf exception escape, so an unreadable PDF upload returned `500`; it now raises `ExtractionError("invalid_pdf")`, which the upload service already maps to `400`. Each has a test. Not changed, only reported: no request-size or PDF page limit on `POST /cases`, and no per-IP login limit (already documented under SEC-19).
+**Date:** 2026-12-22
+
+### 50. CI scope
+**Decision:** `.github/workflows/ci.yml` runs on push to `main` or `master` and on pull requests: a backend job (Python 3.13, `pytest` with `-rs`, failing if the log contains "skipped") and a web job (Node 22, `npm ci`, `npm test`, `npm run build`). The Playwright e2e (NFR-08) is not run in CI because it needs a downloaded browser and a second server. CI uses the fake LLM only and no secrets; the session secret and API key in tests come from the test code itself.
+**Date:** 2026-12-22

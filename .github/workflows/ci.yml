@@ -1,0 +1,73 @@
+name: CI
+
+# Offline only: the backend tests use the fake LLM (NFR-02) and no job needs a secret.
+# CLAUDE_BIN points at a path that does not exist, so even a test that forgot to inject the
+# fake provider could not reach a real model.
+#
+# The Playwright end-to-end test (NFR-08, `npm run e2e`) is NOT run here: it needs a
+# downloaded browser (`npx playwright install chromium`) and a second backend server.
+# Run it locally before a release.
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CLAUDE_BIN: /nonexistent/claude
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pytest
+
+      - name: Run backend tests
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest tests -q --tb=short -rs | tee pytest.log
+
+      - name: Fail if any test was skipped
+        shell: bash
+        run: |
+          if grep -i "skipped" pytest.log; then
+            echo "::error::pytest reported skipped tests; a skipped test is an unverified requirement"
+            exit 1
+          fi
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Type-check and build
+        run: npm run build

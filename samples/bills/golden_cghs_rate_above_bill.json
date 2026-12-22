@@ -1,0 +1,48 @@
+{
+  "synthetic": "SYNTHETIC — not real patient data. Golden-set bill: CGHS rate billed above the scheduled rate (FR-25)",
+  "header": {
+    "scheme": "CGHS",
+    "admission_date": "2026-09-01",
+    "discharge_date": "2026-09-02",
+    "bill_total_paise": 95000,
+    "package_code": null,
+    "patient_name": "Farida Quasim",
+    "uhid": "UHID-GOLD-0001",
+    "phone": "9999955551",
+    "aadhaar": "555500001111",
+    "address": "7 Golden Row, Test City",
+    "date_of_birth": "1975-02-20"
+  },
+  "lines": [
+    {
+      "line_no": 1,
+      "description": "Complete blood count",
+      "code": "CGH-INV-CBC",
+      "quantity": 2,
+      "rate_paise": 15000,
+      "amount_paise": 30000,
+      "service_date": "2026-09-01",
+      "section": "Investigations"
+    },
+    {
+      "line_no": 2,
+      "description": "X-ray chest",
+      "code": "CGH-INV-XRAY",
+      "quantity": 1,
+      "rate_paise": 25000,
+      "amount_paise": 25000,
+      "service_date": "2026-09-01",
+      "section": "Investigations"
+    },
+    {
+      "line_no": 3,
+      "description": "Specialist consultation",
+      "code": "CGH-CON-SPL",
+      "quantity": 1,
+      "rate_paise": 40000,
+      "amount_paise": 40000,
+      "service_date": "2026-09-01",
+      "section": "Doctor Fees"
+    }
+  ]
+}

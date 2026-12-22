@@ -38,6 +38,25 @@ def test_json_paise_field_must_be_int_not_float():
     assert exc.value.error_code == "invalid_json_bill"
 
 
+def test_fr02_malformed_pdf_is_invalid_input_not_a_crash(db_session):
+    """Bytes that are not a readable PDF raise ExtractionError("invalid_pdf"), which the
+    upload service maps to a 400, instead of leaking a parser exception (a 500). (FR-01, FR-02)"""
+    import base64
+
+    from app import services
+    from app.extract import extract_pdf
+
+    for junk in (b"this is not a pdf", b""):
+        with pytest.raises(ExtractionError) as exc:
+            extract_pdf(junk)
+        assert exc.value.error_code == "invalid_pdf"
+
+    with pytest.raises(services.BadRequest):
+        services.upload_case(
+            db_session, 1, "uploader-1", pdf_base64=base64.b64encode(b"this is not a pdf").decode()
+        )
+
+
 def test_llm_fallback_bad_amount_string_raises():
     """A fallback line whose amount doesn't convert to paise fails extraction, never a
     guessed number. (FR-02, AI-05)"""

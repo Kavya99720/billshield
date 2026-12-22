@@ -1,0 +1,48 @@
+{
+  "synthetic": "SYNTHETIC — not real patient data. Golden-set bill: an operation-theatre line with no code and no package on the bill (FR-09 'no package code'), plus a rate above schedule (FR-25)",
+  "header": {
+    "scheme": "PMJAY",
+    "admission_date": "2026-10-02",
+    "discharge_date": "2026-10-03",
+    "bill_total_paise": 490000,
+    "package_code": null,
+    "patient_name": "Imtiaz Barkatullah",
+    "uhid": "UHID-GOLD-0004",
+    "phone": "9999955554",
+    "aadhaar": "555500004444",
+    "address": "10 Golden Row, Test City",
+    "date_of_birth": "1983-04-30"
+  },
+  "lines": [
+    {
+      "line_no": 1,
+      "description": "Operation theatre charges",
+      "code": null,
+      "quantity": 1,
+      "rate_paise": 400000,
+      "amount_paise": 400000,
+      "service_date": "2026-10-02",
+      "section": "Operation Theatre"
+    },
+    {
+      "line_no": 2,
+      "description": "General consultation",
+      "code": "PMJ-CON-GEN",
+      "quantity": 1,
+      "rate_paise": 30000,
+      "amount_paise": 30000,
+      "service_date": "2026-10-02",
+      "section": "Doctor Fees"
+    },
+    {
+      "line_no": 3,
+      "description": "Complete blood count",
+      "code": "PMJ-INV-CBC",
+      "quantity": 3,
+      "rate_paise": 20000,
+      "amount_paise": 60000,
+      "service_date": "2026-10-02",
+      "section": "Investigations"
+    }
+  ]
+}
